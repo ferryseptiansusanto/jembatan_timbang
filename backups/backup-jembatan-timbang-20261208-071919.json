@@ -1,0 +1,72 @@
+{
+  "application": "Jembatan Timbang",
+  "schema_version": 1,
+  "generated_at": "2026-12-08T07:19:19+07:00",
+  "tables": {
+    "scale_configs": [
+      {
+        "id": 1,
+        "com_port": "COM1",
+        "baudrate": 9600,
+        "zero_band_kg": "0.00",
+        "stability_tolerance_kg": "10.00",
+        "loadcell_count": 6,
+        "loadcell_capacity_kg": "50000.00",
+        "loadcell_error_percent": "0.1000",
+        "min_net_weight_kg": "100.00",
+        "base_image_url": "D:/timbang/images",
+        "cctv_enabled": false,
+        "cctv_in_url": null,
+        "cctv_out_url": null,
+        "gate_enabled": false,
+        "gate_endpoint_url": null,
+        "rfid_anpr_enabled": false,
+        "rfid_anpr_endpoint": null,
+        "created_at": "2026-12-08T00:19:19",
+        "updated_at": "2026-12-08T00:19:19"
+      }
+    ],
+    "users": [
+      {
+        "id": 1,
+        "username": "admin",
+        "full_name": "Administrator",
+        "password_hash": "pbkdf2_sha256$1000$8c4d0af0bf5d5cba97730b3730b08da9$5a9796358f18a64aaaa5744ec214f88166cd298bdc94cb083b05feeb3ba9b20a",
+        "pin_hash": "pbkdf2_sha256$1000$7e53f9ea5246c5a8a3daf025e8c1ee18$ca30cbede2f629bf06bebd5f20fbdfe04b6722933d6b70d3b532dd1f063947ea",
+        "role": "ADMIN",
+        "is_active": true,
+        "created_at": "2026-12-08T00:19:19",
+        "updated_at": "2026-12-08T00:19:19"
+      }
+    ],
+    "audit_logs": [
+      {
+        "id": 1,
+        "user_id": 1,
+        "action": "UPDATE_SETTINGS",
+        "target_table": "scale_configs",
+        "target_id": 1,
+        "details": "Konfigurasi timbangan COM1@9600, ambang batas valid 400.00 kg.",
+        "created_at": "2026-12-08T00:19:19"
+      },
+      {
+        "id": 2,
+        "user_id": 1,
+        "action": "EXPORT_BACKUP",
+        "target_table": "database",
+        "target_id": null,
+        "details": "Backup 3 baris data ke backup-jembatan-timbang-20261208-071919.json.",
+        "created_at": "2026-12-08T00:19:19"
+      },
+      {
+        "id": 3,
+        "user_id": 1,
+        "action": "CHANGE_PASSWORD",
+        "target_table": "users",
+        "target_id": 1,
+        "details": "Password diubah melalui menu File > Ganti Password.",
+        "created_at": "2026-12-08T00:19:19"
+      }
+    ]
+  }
+}

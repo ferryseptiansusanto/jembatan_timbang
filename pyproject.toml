@@ -1,0 +1,43 @@
+[project]
+name = "jembatantimbang"
+version = "0.1.0"
+description = "Aplikasi desktop Jembatan Timbang (weighbridge) client-server PostgreSQL dengan arsitektur MVVC dan Flet 1.x"
+readme = "README.md"
+authors = [
+    { name = "ferry septian s", email = "ferryseptiansusanto@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "flet>=1.1.4",
+    "openpyxl",
+    "psycopg[binary]>=3.3.9",
+    "pydantic-settings>=2.16.4",
+    "pyserial>=3.5",
+    "python-dotenv>=1.2.4",
+    "reportlab",
+    "sqlalchemy>=2.0",
+]
+
+[tool.uv]
+# Desktop application (not a distributable library): the source packages live in
+# the top-level directories core/, hardware/, models/, and modules/.
+package = false
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: pengujian yang memerlukan database PostgreSQL pengujian",
+    "e2e: pengujian alur penuh antar modul melalui coordinator",
+]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.22.3",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pytest-mock>=3.17.0",
+]

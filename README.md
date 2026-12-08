@@ -1,0 +1,240 @@
+# Jembatan Timbang (Weighbridge Enterprise)
+
+Aplikasi desktop **Jembatan Timbang** untuk pencatatan timbang truk secara
+*client-server*: PC Pos Timbang, PC Gudang, dan PC Finance terhubung ke satu
+server **PostgreSQL** terpusat. Seluruh foto bukti (Surat Jalan & snapshot CCTV)
+disimpan sebagai **path relatif** pada penyimpanan file bersama, bukan BLOB.
+
+| Komponen | Teknologi |
+| --- | --- |
+| Runtime | Python >= 3.12 |
+| Package manager | `uv` |
+| UI Desktop | Flet >= 1.1.4 (Material 3) |
+| ORM & Migrasi | SQLAlchemy 2.0 (`Mapped`/`mapped_column`) + Alembic |
+| Database | PostgreSQL dengan driver `psycopg` v3 |
+| Testing | `pytest`, `pytest-cov`, `pytest-mock` |
+
+Arsitektur aplikasi mengikuti pola **MVVC** (`Model` – `View` – `ViewModel/State` –
+`Coordinator`). Aturan lengkap ada di `.cline/rules/` dan roadmap pengerjaan di
+`.cline/roadmap.md`.
+
+## 1. Prasyarat
+
+1. Python 3.12 atau lebih baru.
+2. [`uv`](https://docs.astral.sh/uv/) terpasang.
+3. PostgreSQL 16+ berjalan dan dapat dihubungi (default `localhost:5432`).
+
+## 2. Instalasi
+
+```powershell
+# 1. Pasang seluruh dependency (termasuk grup dev)
+uv sync
+
+# 2. Siapkan konfigurasi lingkungan
+Copy-Item .env.example .env
+#    lalu edit .env: ganti USER/PASSWORD sesuai PostgreSQL Anda
+```
+
+Seluruh kredensial hanya berada di `.env` (tidak pernah di-commit dan tidak
+pernah dicetak ke log; URL database selalu dimasking menjadi
+`postgresql+psycopg://user:***@host:5432/dbname`).
+
+### Variabel `.env` yang dipakai
+
+| Variabel | Keterangan |
+| --- | --- |
+| `DATABASE_URL` | Database utama, format `postgresql+psycopg://user:password@host:5432/dbname` |
+| `TEST_DATABASE_URL` | Database pengujian terpisah untuk `pytest` |
+| `BASE_IMAGE_URL` | Folder/NAS penyimpanan foto Surat Jalan & CCTV |
+| `LOG_LEVEL` | Level logging aplikasi (`INFO`, `DEBUG`, ...) |
+| `DATABASE_ECHO` | `true` hanya saat debugging query SQLAlchemy |
+| `SCALE_COM_PORT` | Port serial indikator timbangan (mis. `COM3`); kosong = mode Simulator |
+| `SCALE_BAUDRATE` | Baudrate indikator (default `9600`) |
+| `SCALE_SIMULATOR` | `true` memaksa mode Simulator walau `SCALE_COM_PORT` diisi |
+| `BACKUP_DIR` | Folder tujuan **File > Export Backup Data**; kosong = `<proyek>/backups` |
+
+> Indikator timbangan dibaca di latar belakang (`page.run_task` +
+> `asyncio.to_thread`) sehingga UI tidak pernah *freezing*; kabel yang terlepas
+> hanya membuat status header menjadi `Indikator terputus` dan port dicoba ulang
+> otomatis. Tanpa `SCALE_COM_PORT` aplikasi berjalan memakai **mode Simulator**
+> (berat tetap `14.520,00 kg`) agar bisa dikembangkan tanpa alat fisik.
+
+## 3. Menyiapkan Database
+
+Buat dua database (utama dan pengujian) dengan `psql`:
+
+```powershell
+$env:PGPASSWORD = "password-anda"
+psql -U postgres -h localhost -c "CREATE DATABASE jembatan_timbang;"
+psql -U postgres -h localhost -c "CREATE DATABASE jembatan_timbang_test;"
+```
+
+## 4. Migrasi Database (Alembic)
+
+```powershell
+uv run alembic upgrade head      # terapkan seluruh revisi
+uv run alembic downgrade base    # kembalikan seluruh revisi (rollback penuh)
+uv run alembic current           # revisi yang sedang aktif
+uv run alembic revision --autogenerate -m "deskripsi perubahan"
+```
+
+URL migrasi dibaca dari `.env`. Untuk menjalankan migrasi ke database lain tanpa
+mengubah `.env`:
+
+```powershell
+uv run alembic -x database_url=postgresql+psycopg://user:pass@host:5432/dbname upgrade head
+```
+
+> Revisi pertama `ac8d5408c828` (Task 0.1.2) membuat tabel `users`,
+> `scale_configs`, dan `audit_logs` beserta index dan `CHECK` constraint-nya.
+
+### Seeder Akun Administrator Awal
+
+```powershell
+uv run python -m core.seeder      # aman dijalankan berulang kali (idempoten)
+```
+
+Akun `ADMIN` hanya dibuat bila `username` belum terdaftar, lalu password dan PIN
+disimpan sebagai digest **PBKDF2-HMAC-SHA256** (tidak pernah teks polos).
+Kredensial awal dibaca dari `.env`:
+
+```text
+DEFAULT_ADMIN_USERNAME=admin
+DEFAULT_ADMIN_FULL_NAME=Administrator
+DEFAULT_ADMIN_PASSWORD=Admin#12345
+DEFAULT_ADMIN_PIN=123456
+```
+
+> Ganti password/PIN bawaan setelah login pertama (menu **File > Ganti Password**).
+> Seeder mencetak peringatan bila masih memakai nilai bawaan tersebut.
+>
+> Catatan: nilai `.env` yang mengandung `#` **wajib** diapit tanda kutip ganda
+> (`DEFAULT_ADMIN_PASSWORD="Admin#12345"`), karena parser `.env` menganggap sisa
+> baris setelah `#` sebagai komentar.
+
+## 5. Menjalankan Aplikasi
+
+```powershell
+uv run python main.py     # membuka jendela desktop Flet
+```
+
+Alur awal aplikasi (Task 0.2.1):
+
+1. **Layar Login** — pilih cepat operator dari daftar akun aktif, masukkan
+   password, lalu tekan **Enter** (atau klik **Masuk**).
+2. **Shell utama** — header menampilkan mini-indikator berat dan operator aktif,
+   diikuti 5 menu: **File**, **Master Data**, **Transaksi**, **Laporan**, dan
+   **Settings**. Menu **Settings** hanya dapat dibuka oleh **Admin/Supervisor**;
+   operator biasa melihat tombolnya nonaktif.
+3. **File** berisi aksi **Ganti Password**, **Export Backup Data**, **Ganti
+   Operator (Lock)**, **Keluar Akun (Logout)**, dan **Keluar Aplikasi**. Lock
+   Screen mempertahankan sesi perangkat (port serial tidak ditutup) sementara
+   operator lain dapat masuk dengan password-nya sendiri.
+4. **Settings** (Admin/Supervisor, Task 1.2.1) mengatur **Port COM**, **Baudrate**,
+   **Folder Penyimpanan Foto**, serta 4 parameter kalibrasi load cell: **Jumlah
+   Load Cell (pcs)**, **Kapasitas per Load Cell (kg)**, **Persentase Error (%)**,
+   dan **Minimal Muatan Diterima (kg)**. Kotak **Ambang Batas Valid** bersifat
+   *read-only* dan dihitung otomatis dengan `Decimal`:
+
+   ```text
+   Margin Error       = Jumlah Load Cell x Kapasitas per Load Cell x %Error / 100
+   Ambang Batas Valid = Minimal Muatan Diterima + Margin Error
+   ```
+
+   Contoh bawaan: `4 x 50.000 kg x 0,1% = 200,00 kg` sehingga ambang batas valid
+   `50,00 + 200,00 = 250,00 kg`. Nilai disimpan ke tabel `scale_configs` beserta
+   baris `AuditLog` (`UPDATE_SETTINGS`).
+
+   > Perubahan **Port COM/Baudrate** dipakai pada penjalanan aplikasi berikutnya,
+   > karena port dibuka sekali saat *startup*.
+
+### Fitur Menu `File` Baru (Task 1.2.1)
+
+- **Ganti Password** — dialog tiga kolom (password lama, baru, konfirmasi).
+  Password baru minimal 8 karakter, harus sama dengan konfirmasinya, dan berbeda
+  dari yang lama. Password disimpan sebagai digest PBKDF2 dan perubahan dicatat
+  pada `AuditLog` (`CHANGE_PASSWORD`). Teks password dihapus dari memori begitu
+  dialog ditutup.
+- **Export Backup Data** — satu klik, tanpa dialog file. Aplikasi menulis
+  snapshot **JSON** seluruh tabel ke `BACKUP_DIR` (default `<proyek>/backups`)
+  dengan nama `backup-jembatan-timbang-YYYYMMDD-HHMMSS.json`. Nilai `Decimal`
+  disimpan sebagai string dan `datetime` sebagai ISO 8601 sehingga hasilnya
+  portabel. Aksi ini dicatat sebagai `EXPORT_BACKUP` pada `AuditLog`.
+
+> Catatan: karena varian database aktif adalah **PostgreSQL** (`05-2`), backup
+> tidak berupa salinan berkas `.db` melainkan dump JSON lintas backend.
+
+## 6. Menjalankan Pengujian
+
+```powershell
+uv run pytest                                   # seluruh test
+uv run pytest tests/unit                        # test headless (tanpa database)
+uv run pytest -m integration                    # test yang butuh PostgreSQL
+uv run pytest --cov=modules --cov=hardware      # laporan cakupan (target >= 80%)
+```
+
+Test integrasi memakai database pada `TEST_DATABASE_URL` dan setiap test berjalan
+di dalam transaksi yang di-`rollback()` setelah selesai. Bila URL pengujian belum
+diisi atau server tidak dapat dihubungi, test integrasi **di-skip** dengan pesan
+yang jelas (bukan gagal), sehingga `uv run pytest tests/unit` tetap dapat
+dijalankan tanpa PostgreSQL.
+
+## 7. Struktur Proyek
+
+```text
+.
+├── main.py                  # Entry point (< 20 baris): AppCoordinator + AuthCoordinator
+├── alembic/                 # Scaffold migrasi standar (render_as_batch=False)
+│   ├── env.py               # Resolusi URL: -x database_url -> alembic.ini -> .env
+│   └── versions/            # Berkas revisi migrasi
+├── core/                    # Fondasi lintas modul (tanpa import modules/)
+│   ├── app_coordinator.py   # Shell: header mini-berat, 5 menu, lifecycle jendela
+│   ├── base_logic.py        # BaseLogic: _read() & _mutate() (commit/rollback)
+│   ├── config.py            # pydantic-settings + masking kredensial
+│   ├── database.py          # Engine & session PostgreSQL (pool 10/20, pre_ping)
+│   ├── exceptions.py        # Hierarki WeighbridgeError
+│   ├── permissions.py       # Aturan peran 5 menu utama (murni Python)
+│   ├── seeder.py            # Seeder idempoten akun ADMIN bawaan
+│   ├── security.py          # Hashing password/PIN (PBKDF2-HMAC-SHA256)
+│   ├── shell_state.py       # ShellState + format berat (murni dataclass)
+│   └── theme.py             # Tema Flet 1.x, palet warna, token layout
+├── hardware/
+│   └── plugins/             # Plugin CCTV, Barrier Gate, RFID/ANPR (Fase 4)
+├── models/                  # Tabel SQLAlchemy 2.0 (Task 0.1.2 dan seterusnya)
+│   ├── base.py              # DeclarativeBase + AuditMixin (created_at/updated_at)
+│   ├── auth.py              # User + UserRole (ADMIN/SUPERVISOR/OPERATOR)
+│   ├── master.py            # ScaleConfig (serial, kalibrasi, plugin, image URL)
+│   └── transaction.py       # AuditLog
+├── modules/
+│   ├── auth/                # Login & Lock Screen (MVVC lengkap sejak Task 0.2.1)
+│   │   ├── auth_state.py    # AuthState + OperatorOption (tanpa flet/sqlalchemy)
+│   │   ├── auth_logic.py    # AuthLogic(BaseLogic): kredensial + audit trail
+│   │   ├── auth_view.py     # Rendering Flet 1.x (tanpa SQLAlchemy)
+│   │   └── auth_coordinator.py  # Event -> Logic asinkron -> State -> shell
+│   ├── dashboard/           # Welcome dashboard real-time
+│   ├── weighing/            # Siklus timbang 2 tahap
+│   ├── master_data/         # Kendaraan, armada, relasi, material
+│   ├── history/             # Riwayat, cetak PDF, ekspor Excel
+│   └── settings/            # Konfigurasi timbangan, plugin, pengguna
+└── tests/
+    ├── conftest.py          # Fixture DB terisolasi + config Alembic
+    ├── fakes.py             # FakePage & StubAuthLogic untuk test headless
+    ├── unit/                # Test headless (tanpa GUI & tanpa database)
+    ├── integration/         # Test transaksi database & constraint
+    └── e2e/                 # Test alur penuh antar modul
+```
+
+Setiap modul fitur di `modules/<nama>/` berisi empat lapisan terpisah:
+`*_state.py`, `*_logic.py`, `*_view.py`, dan `*_coordinator.py`.
+
+## 8. Konvensi Kode Singkat
+
+- Komentar, docstring, log, dan identifier berbahasa **Inggris**; seluruh teks UI
+  dan pesan error pengguna berbahasa **Indonesia**.
+- `from __future__ import annotations` + type hints wajib pada setiap fungsi.
+- `logging.getLogger(__name__)` di level modul; `print()` dilarang.
+- Nilai berat/uang memakai `Decimal` di Python dan `Numeric(12, 2)` di database.
+- Tidak boleh ada API Flet 0.x (`ft.app`, `ft.colors`, `ft.icons`,
+  `ft.ElevatedButton`, `page.go`, ...); gunakan `ft.run`, `ft.Colors`, `ft.Icons`,
+  `ft.Button`, dan `page.push_route`.
+
