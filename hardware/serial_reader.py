@@ -48,13 +48,22 @@ except ImportError:  # pragma: no cover - simulator must still work
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "ALLOWED_DATA_BITS",
+    "ALLOWED_FLOW_CONTROLS",
+    "ALLOWED_PARITIES",
+    "ALLOWED_STOP_BITS",
     "DEFAULT_BAUDRATE",
+    "DEFAULT_DATA_BITS",
+    "DEFAULT_FLOW_CONTROL",
+    "DEFAULT_PARITY",
     "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_RECONNECT_INTERVAL_S",
     "DEFAULT_STABILITY_SAMPLES",
     "DEFAULT_STABILITY_TOLERANCE_KG",
+    "DEFAULT_STOP_BITS",
     "MODE_SERIAL",
     "MODE_SIMULATOR",
+    "STOP_BITS_VALUES",
     "IndikatorSample",
     "ScaleReader",
     "ScaleReaderConfig",
@@ -77,6 +86,22 @@ DEFAULT_POLL_INTERVAL_S: Final = 0.2
 DEFAULT_RECONNECT_INTERVAL_S: Final = 2.0
 DEFAULT_STABILITY_TOLERANCE_KG: Final = Decimal("10.00")
 DEFAULT_STABILITY_SAMPLES: Final = 3
+
+# --- UART framing (RS232 indicator) ------------------------------------------
+# The frame format belongs to the indicator manual: modern devices stream ASCII
+# with 8-N-1, while older ones (e.g. legacy Mettler Toledo/A&D) send 7-E-1.
+DEFAULT_DATA_BITS: Final = 8
+DEFAULT_PARITY: Final = "N"
+DEFAULT_STOP_BITS: Final = "1"
+DEFAULT_FLOW_CONTROL: Final = "NONE"
+ALLOWED_DATA_BITS: Final[frozenset[int]] = frozenset({5, 6, 7, 8})
+ALLOWED_PARITIES: Final[frozenset[str]] = frozenset({"N", "E", "O", "M", "S"})
+ALLOWED_STOP_BITS: Final[frozenset[str]] = frozenset({"1", "1.5", "2"})
+ALLOWED_FLOW_CONTROLS: Final[frozenset[str]] = frozenset(
+    {"NONE", "XONXOFF", "RTSCTS", "DSRDTR"}
+)
+# pyserial compares ``stopbits`` against these float values.
+STOP_BITS_VALUES: Final[dict[str, float]] = {"1": 1.0, "1.5": 1.5, "2": 2.0}
 
 UNIT_FACTORS: Final[dict[str, Decimal]] = {
     "kg": Decimal("1"),
@@ -296,6 +321,77 @@ class SimulatorSource:
         return (self.base_weight_kg + noise).quantize(WEIGHT_QUANTUM)
 
 
+def _field_text(source: object | None, field: str) -> str:
+    """Return ``source.field`` trimmed as text (``""`` when absent or empty)."""
+    if source is None:
+        return ""
+    value = getattr(source, field, None)
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _field_baudrate(source: object | None, field: str) -> int:
+    """Return ``source.field`` as a positive ``int`` (``0`` when unusable)."""
+    text = _field_text(source, field)
+    if not text:
+        return 0
+    try:
+        value = int(text)
+    except ValueError:
+        logger.warning("Baudrate tersimpan tidak valid (%r); memakai nilai .env", text)
+        return 0
+    return value if value > 0 else 0
+
+
+def _frame_choice(
+    source: object | None,
+    field: str,
+    fallback: str,
+    default: str,
+    allowed: frozenset[str],
+    label: str,
+) -> str:
+    """Return the stored ``field`` (or ``fallback``) restricted to ``allowed``.
+
+    A malformed value never stops the application from starting: it is logged and
+    replaced by ``default``, exactly like an unsupported stored baudrate.
+    """
+    text = (_field_text(source, field) or (fallback or "").strip()).upper()
+    if text in allowed:
+        return text
+    if text:
+        logger.warning("%s tidak dikenal (%r); memakai %s", label, text, default)
+    return default
+
+
+def _frame_data_bits(
+    source: object | None,
+    fallback: int,
+    *,
+    label: str = "Data bits",
+) -> int:
+    """Return the stored/env data bits restricted to ``ALLOWED_DATA_BITS``."""
+    text = _field_text(source, "data_bits")
+    # ``0`` (or any non positive text) means "not configured yet" on the detached
+    # ``ScaleConnection``, so the ``.env`` fallback takes over.
+    if not text.isdigit() or int(text) <= 0:
+        text = str(fallback or "")
+    try:
+        value = int(text)
+    except ValueError:
+        logger.warning(
+            "%s tidak valid (%r); memakai %s", label, text, DEFAULT_DATA_BITS
+        )
+        return DEFAULT_DATA_BITS
+    if value in ALLOWED_DATA_BITS:
+        return value
+    logger.warning(
+        "%s di luar rentang (%r); memakai %s", label, text, DEFAULT_DATA_BITS
+    )
+    return DEFAULT_DATA_BITS
+
+
 @dataclass(frozen=True, slots=True)
 class ScaleReaderConfig:
     """Immutable configuration of one :class:`ScaleReader`.
@@ -309,6 +405,10 @@ class ScaleReaderConfig:
     mode: str = MODE_SIMULATOR
     com_port: str = ""
     baudrate: int = DEFAULT_BAUDRATE
+    data_bits: int = DEFAULT_DATA_BITS
+    parity: str = DEFAULT_PARITY
+    stop_bits: str = DEFAULT_STOP_BITS
+    flow_control: str = DEFAULT_FLOW_CONTROL
     read_timeout_s: float = DEFAULT_READ_TIMEOUT_S
     stability_tolerance_kg: Decimal = DEFAULT_STABILITY_TOLERANCE_KG
     stability_samples: int = DEFAULT_STABILITY_SAMPLES
@@ -328,6 +428,13 @@ class ScaleReaderConfig:
             )
         object.__setattr__(self, "mode", mode)
         object.__setattr__(self, "com_port", (self.com_port or "").strip())
+        object.__setattr__(self, "parity", (self.parity or "").strip().upper())
+        object.__setattr__(self, "stop_bits", (self.stop_bits or "").strip())
+        object.__setattr__(
+            self,
+            "flow_control",
+            (self.flow_control or "").strip().upper(),
+        )
         object.__setattr__(
             self,
             "stability_tolerance_kg",
@@ -346,6 +453,23 @@ class ScaleReaderConfig:
         )
         if self.baudrate <= 0:
             raise ValueError("Baudrate harus lebih besar dari nol.")
+        if self.data_bits not in ALLOWED_DATA_BITS:
+            raise ValueError(
+                "Data bits serial harus 5, 6, 7, atau 8 (indikator lama "
+                "memakai 7)."
+            )
+        if self.parity not in ALLOWED_PARITIES:
+            raise ValueError("Parity serial harus N, E, O, M, atau S.")
+        if self.stop_bits not in ALLOWED_STOP_BITS:
+            raise ValueError("Stop bits serial harus 1, 1.5, atau 2.")
+        if self.stop_bits == "1.5" and self.data_bits != 5:
+            raise ValueError(
+                "Stop bits 1.5 hanya dapat dipakai bersama data bits 5."
+            )
+        if self.flow_control not in ALLOWED_FLOW_CONTROLS:
+            raise ValueError(
+                "Flow control serial harus NONE, XONXOFF, RTSCTS, atau DSRDTR."
+            )
         if self.read_timeout_s <= 0:
             raise ValueError("Timeout pembacaan serial harus lebih besar dari nol.")
         if self.poll_interval_s <= 0:
@@ -375,16 +499,67 @@ class ScaleReaderConfig:
             return "simulator"
         return f"{self.com_port}@{self.baudrate}"
 
-    @classmethod
-    def from_settings(cls, settings: Settings | None = None) -> ScaleReaderConfig:
-        """Build a config from the ``SCALE_*`` environment variables.
+    @property
+    def frame_label(self) -> str:
+        """UART frame format such as ``8-N-1`` or ``7-E-1`` (used in logs)."""
+        return f"{self.data_bits}-{self.parity}-{self.stop_bits}"
 
-        The database driven ``ScaleConfig`` (Task 1.2.1) overrides this bootstrap
-        configuration later; without a ``SCALE_COM_PORT`` the reader starts in
-        Simulator mode so the application runs on a developer PC.
+    @classmethod
+    def from_scale_config(
+        cls,
+        stored: object | None = None,
+        settings: Settings | None = None,
+    ) -> ScaleReaderConfig:
+        """Build a config from the saved ``scale_configs`` row (``.env`` fallback).
+
+        ``stored`` is any object exposing ``com_port``, ``baudrate``, and the UART
+        framing fields - the ``ScaleConfig`` row or the detached
+        :class:`modules.settings.settings_logic.ScaleConnection` - so this module
+        still never imports ``models`` or ``modules``. The saved row wins; the
+        ``SCALE_*`` values of the ``.env`` file are only used when the row (or the
+        whole table) is still empty. An unknown framing value is logged and
+        replaced by its default instead of blocking the start-up.
+        ``SCALE_SIMULATOR=true`` always forces the Simulator mode so a developer
+        PC keeps working without a physical indicator.
         """
         resolved = settings if settings is not None else get_settings()
-        com_port = (resolved.scale_com_port or "").strip()
+        com_port = _field_text(stored, "com_port") or (
+            resolved.scale_com_port or ""
+        ).strip()
+        baudrate = _field_baudrate(stored, "baudrate") or resolved.scale_baudrate
+        data_bits = _frame_data_bits(stored, resolved.scale_data_bits)
+        parity = _frame_choice(
+            stored,
+            "parity",
+            resolved.scale_parity,
+            DEFAULT_PARITY,
+            ALLOWED_PARITIES,
+            "Parity",
+        )
+        stop_bits = _frame_choice(
+            stored,
+            "stop_bits",
+            resolved.scale_stop_bits,
+            DEFAULT_STOP_BITS,
+            ALLOWED_STOP_BITS,
+            "Stop bits",
+        )
+        if stop_bits == "1.5" and data_bits != 5:
+            logger.warning(
+                "Kombinasi data bits %s dengan stop bits 1.5 tidak valid; "
+                "memakai stop bits %s",
+                data_bits,
+                DEFAULT_STOP_BITS,
+            )
+            stop_bits = DEFAULT_STOP_BITS
+        flow_control = _frame_choice(
+            stored,
+            "flow_control",
+            resolved.scale_flow_control,
+            DEFAULT_FLOW_CONTROL,
+            ALLOWED_FLOW_CONTROLS,
+            "Flow control",
+        )
         mode = (
             MODE_SIMULATOR
             if resolved.scale_simulator or not com_port
@@ -393,8 +568,23 @@ class ScaleReaderConfig:
         return cls(
             mode=mode,
             com_port=com_port,
-            baudrate=resolved.scale_baudrate,
+            baudrate=baudrate,
+            data_bits=data_bits,
+            parity=parity,
+            stop_bits=stop_bits,
+            flow_control=flow_control,
         )
+
+    @classmethod
+    def from_settings(cls, settings: Settings | None = None) -> ScaleReaderConfig:
+        """Build a config from the ``SCALE_*`` environment variables only.
+
+        Kept as the ``.env`` bootstrap path: without a ``SCALE_COM_PORT`` the
+        reader starts in Simulator mode so the application runs on a developer
+        PC. The database driven configuration is applied through
+        :meth:`from_scale_config`.
+        """
+        return cls.from_scale_config(None, settings)
 
 
 class ScaleReader:
@@ -583,7 +773,11 @@ class ScaleReader:
         self._reconnect_at = 0.0
         self._detector.reset()
         self._last_reading = None
-        logger.info("Port serial %s terbuka", self.config.serial_label)
+        logger.info(
+            "Port serial %s (%s) terbuka",
+            self.config.serial_label,
+            self.config.frame_label,
+        )
         return self._stream
 
     def _open_stream(self) -> Any:
@@ -599,9 +793,12 @@ class ScaleReader:
         stream = factory(
             port=self.config.com_port,
             baudrate=self.config.baudrate,
-            bytesize=8,
-            parity="N",
-            stopbits=1,
+            bytesize=self.config.data_bits,
+            parity=self.config.parity,
+            stopbits=STOP_BITS_VALUES[self.config.stop_bits],
+            xonxoff=self.config.flow_control == "XONXOFF",
+            rtscts=self.config.flow_control == "RTSCTS",
+            dsrdtr=self.config.flow_control == "DSRDTR",
             timeout=self.config.read_timeout_s,
             write_timeout=self.config.read_timeout_s,
         )

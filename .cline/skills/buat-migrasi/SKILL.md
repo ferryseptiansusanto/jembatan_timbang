@@ -27,6 +27,15 @@ Periksa skrip baru di `alembic/versions/` dan pastikan:
 - Tipe `ENUM` pada PostgreSQL dibuat dan dihapus dengan urutan yang benar saat `downgrade()`.
 - Tidak ada operasi `drop_table` atau `drop_column` tidak sengaja akibat *metadata drift*.
 
+#### 3.5 Migrasi Destruktif (`DROP COLUMN` / `DROP TABLE`)
+Bila revisi akan menghapus kolom atau tabel, ikuti subbagian **"Migrasi Destruktif"** pada `.cline/rules/04-sqlalchemy-core.md`:
+1. Backup `pg_dump -Fc` dan catat `uv run alembic current` **sebelum** mengeksekusi apa pun.
+2. Jalankan preflight penghitungan baris terdampak; hentikan bila ada data tanpa backup.
+3. Backfill ke struktur baru **di dalam `upgrade()` yang sama**, lalu bandingkan jumlah baris (selisih → `raise` agar transaksi DDL dibatalkan).
+4. `op.execute("SET LOCAL lock_timeout = '5s'")` sebelum DDL yang membutuhkan `ACCESS EXCLUSIVE`.
+5. `downgrade()` wajib `add_column` + backfill balik, dan docstring revisi mencatat data yang tidak dapat dipulihkan.
+6. Rehearsal `upgrade head` → `downgrade <revisi sebelumnya>` → `upgrade head` pada `TEST_DATABASE_URL`.
+
 #### 4. Strategi Backfill Data Aman
 Untuk perubahan nama kolom atau konversi menjadi `nullable=False`:
 1. Tambahkan kolom baru sebagai `nullable=True` terlebih dahulu.

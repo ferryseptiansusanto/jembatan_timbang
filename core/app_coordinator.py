@@ -28,12 +28,16 @@ from typing import Final
 
 import flet as ft
 
+from core import database as database_impl
 from core import permissions, shell_state, theme
 from core.config import get_settings
+from core.exceptions import WeighbridgeError
 from core.shell_state import MenuEntry, ShellState
 from hardware.serial_reader import ScaleReader, ScaleReaderConfig, ScaleReading
 
 logger = logging.getLogger(__name__)
+
+SCHEMA_GUARD_TITLE: Final = "Skema Database Tidak Sesuai"
 
 __all__ = [
     "FILE_ACTION_CHANGE_PASSWORD",
@@ -103,6 +107,7 @@ class AppCoordinator:
         self._closing = False
         self._scale_reader: ScaleReader | None = None
         self._scale_running = False
+        self._scale_generation = 0
         self._last_scale_signature: tuple[str, Decimal | None, bool] | None = None
 
         self._shell = self._build_shell()
@@ -249,15 +254,18 @@ class AppCoordinator:
                 "Pembaca timbangan belum siap; percobaan koneksi diulang otomatis"
             )
         self._scale_running = True
+        self._scale_generation += 1
+        generation = self._scale_generation
         run_task = getattr(self.page, "run_task", None)
         if not callable(run_task):
             logger.warning("page.run_task tidak tersedia; polling timbangan dilewati")
             return
-        run_task(self._poll_scale_loop)
+        run_task(self._poll_scale_loop, generation)
 
     def stop_scale_reader(self) -> None:
         """Stop the polling loop and release the serial port (idempotent)."""
         self._scale_running = False
+        self._scale_generation += 1
         reader, self._scale_reader = self._scale_reader, None
         self._last_scale_signature = None
         if reader is None:
@@ -270,13 +278,56 @@ class AppCoordinator:
         if not self._closing:
             self.refresh()
 
-    async def _poll_scale_loop(self) -> None:
-        """Read the indicator until the task stops or the window closes."""
+    def restart_scale_reader(self, stored: object | None = None) -> ScaleReaderConfig:
+        """Rebuild the indicator reader from the saved configuration.
+
+        ``stored`` is the ``scale_configs`` row (or any object exposing
+        ``com_port``/``baudrate``); ``None`` falls back to the ``SCALE_*`` values
+        of the ``.env`` file. Used at startup, where blocking on the port is
+        acceptable because the window is not painted yet.
+        """
+        config = ScaleReaderConfig.from_scale_config(stored)
+        self.stop_scale_reader()
+        self.start_scale_reader(ScaleReader(config))
+        logger.info("Pembaca timbangan dimuat untuk %s", config.serial_label)
+        return config
+
+    async def apply_scale_config(
+        self,
+        stored: object | None = None,
+    ) -> ScaleReaderConfig:
+        """Switch the indicator reader to the saved port without a restart.
+
+        The previous port is closed first (a serial port has a single owner),
+        then the blocking ``open()`` runs inside ``asyncio.to_thread`` and the
+        polling task is replaced. The header therefore keeps updating while the
+        operator stays on the Settings screen (``.cline/rules/03-flet-ui.md``).
+        """
+        config = ScaleReaderConfig.from_scale_config(stored)
+        reader = ScaleReader(config)
+        self.stop_scale_reader()
+        await asyncio.to_thread(reader.open)
+        if self._closing:
+            await asyncio.to_thread(reader.close)
+            return config
+        self.start_scale_reader(reader)
+        logger.info("Pembaca timbangan dimuat ulang ke %s", config.serial_label)
+        return config
+
+    async def _poll_scale_loop(self, generation: int | None = None) -> None:
+        """Read the indicator until the task stops, the window closes, or the
+        reader is replaced by a newer configuration (``apply_scale_config``).
+        """
         reader = self._scale_reader
         if reader is None:
             return
+        expected = self._scale_generation if generation is None else generation
         try:
-            while self._scale_running and not self._closing:
+            while (
+                self._scale_running
+                and not self._closing
+                and expected == self._scale_generation
+            ):
                 try:
                     reading = await asyncio.to_thread(reader.read_once)
                 except Exception:  # noqa: BLE001 - reader must not kill the loop
@@ -284,13 +335,17 @@ class AppCoordinator:
                     cooldown = reader.reconnect_interval_s
                     await asyncio.sleep(cooldown if cooldown > 0 else 0.5)
                     continue
+                if expected != self._scale_generation or self._closing:
+                    logger.info("Polling timbangan lama dihentikan")
+                    break
                 self._apply_scale_reading(reading, reader)
                 await asyncio.sleep(reader.poll_interval_s)
         except asyncio.CancelledError:
             logger.info("Task polling timbangan dibatalkan")
             raise
         finally:
-            self._scale_running = False
+            if expected == self._scale_generation:
+                self._scale_running = False
             logger.info("Polling timbangan berhenti")
 
     def _apply_scale_reading(
@@ -552,6 +607,22 @@ class AppCoordinator:
     # ------------------------------------------------------------------
     # Dialogs
     # ------------------------------------------------------------------
+    def guard_schema_revision(self) -> bool:
+        """Block the startup when the database schema is not at code head.
+
+        Task 5.5.2 runs the role based camera code only on top of the matching
+        Alembic revision; ``False`` means the caller must stop the bootstrap.
+        """
+        try:
+            database_impl.verify_schema_revision()
+        except WeighbridgeError as exc:
+            logger.warning(
+                "Schema guard rejected the startup: %s", exc.__class__.__name__
+            )
+            self.show_message(SCHEMA_GUARD_TITLE, str(exc))
+            return False
+        return True
+
     def show_message(self, title: str, message: str) -> None:
         """Show a modal information dialog with a single ``Tutup`` action."""
         self.page.show_dialog(

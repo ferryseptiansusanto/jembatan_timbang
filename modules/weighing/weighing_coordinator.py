@@ -22,7 +22,12 @@ Responsibilities (``.cline/rules/02-architecture-mvvc.md`` and ``03-flet-ui.md``
   the snapshot path is attached after a successful save, and every device
   failure only becomes a soft ``state.plugin_notice``
   (``20-3-weighbridge-hardware.md``),
-* stop the refresh task and the plugins when the window closes.
+* stop the refresh task and the plugins when the window closes,
+* paint the optional CCTV preview of the weighing panel (Task 5.4.2 + J.2):
+  one JPEG frame per role based camera (``PLATE``/``LOAD``/``DO``) per click or
+  a one second refresh loop, taken through
+  ``HardwarePluginManager.preview_frame`` (Flet 1.x cannot play RTSP/RTMP, so
+  the panel shows the newest frame of every role instead of a video stream).
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from functools import partial
 from typing import Any, Final
 
@@ -39,8 +45,11 @@ from core import permissions
 from core.app_coordinator import LOCKED_MENU_MESSAGE, LOCKED_MENU_TITLE, AppCoordinator
 from core.exceptions import WeighbridgeError
 from hardware.plugins.base import HardwarePluginManager, build_default_manager
+from hardware.plugins.camera_spec import CameraSpec
 from modules.weighing.weighing_logic import WeighingLogic
 from modules.weighing.weighing_state import (
+    CAMERA_PREVIEW_INTERVAL_S,
+    CAMERA_PREVIEW_MIN_INTERVAL_S,
     FIELD_PLATE_NUMBER,
     PHOTO_EXTENSIONS,
     STAGE_IN,
@@ -91,9 +100,11 @@ PHOTO_DIALOG_FAILED_MESSAGE: Final = (
 LIVE_INTERVAL_S: Final = 0.25
 
 # --- Optional hardware plugin feedback (Task T4.1.1) -------------------------
-SNAPSHOT_STORED_MESSAGE: Final = "Snapshot CCTV {stage} tersimpan: {path}."
+SNAPSHOT_STORED_MESSAGE: Final = (
+    "Snapshot {stage} tersimpan untuk kamera {roles}."
+)
 SNAPSHOT_REJECTED_MESSAGE: Final = (
-    "Snapshot CCTV {stage} tidak dapat disimpan ke data tiket. "
+    "Snapshot {stage} tidak dapat disimpan ke data tiket. "
     "Tiket tetap tersimpan."
 )
 GATE_OPENED_MESSAGE: Final = "Palang otomatis dibuka."
@@ -103,6 +114,16 @@ GATE_FAILED_MESSAGE: Final = (
 PLATE_DETECTED_MESSAGE: Final = (
     "Plat nomor {plate} terisi otomatis dari pembaca RFID/ANPR."
 )
+
+# --- On screen CCTV preview (Task 5.4.2 + Task J.2) --------------------------
+CAMERA_UNAVAILABLE_MESSAGE: Final = (
+    "Pratinjau kamera belum tersedia. Aktifkan plugin CCTV dan kamera pada "
+    "menu Settings."
+)
+CAMERA_PREVIEW_FAILED_MESSAGE: Final = (
+    "Pratinjau kamera gagal diambil. Periksa koneksi kamera atau DVR."
+)
+CAMERA_CONFIG_FLAG: Final = "cctv_enabled"
 
 
 class WeighingCoordinator:
@@ -117,6 +138,7 @@ class WeighingCoordinator:
         file_picker: Any | None = None,
         plugins: HardwarePluginManager | None = None,
         live_interval_s: float = LIVE_INTERVAL_S,
+        camera_interval_s: float = CAMERA_PREVIEW_INTERVAL_S,
     ) -> None:
         self.app = app
         self.state = state if state is not None else WeighingState()
@@ -127,8 +149,13 @@ class WeighingCoordinator:
         self._file_picker = file_picker
         self.view = WeighingView(self.state, self)
         self.live_interval_s = live_interval_s
+        self.camera_interval_s = max(
+            float(camera_interval_s), CAMERA_PREVIEW_MIN_INTERVAL_S
+        )
         self._live_running = False
+        self._camera_running = False
         self._plugin_config: dict[str, object] | None = None
+        self._camera_specs: tuple[CameraSpec, ...] = ()
         self._close_dialog_open = False
         self._void_dialog_open = False
 
@@ -158,6 +185,11 @@ class WeighingCoordinator:
         """``True`` while the live refresh task is scheduled."""
         return self._live_running
 
+    @property
+    def is_camera_running(self) -> bool:
+        """``True`` while the CCTV preview refresh loop is scheduled."""
+        return self._camera_running
+
     # ------------------------------------------------------------------
     # Menu view
     # ------------------------------------------------------------------
@@ -172,6 +204,8 @@ class WeighingCoordinator:
             return ft.Container(expand=True)
         self.sync_session()
         self.sync_live()
+        self.state.set_camera_stage(self.state.stage)
+        self.sync_cameras()
         root = self.view.build_panel()
         self.start_live_sync()
         self._run_background(self.perform_initial_load)
@@ -234,24 +268,65 @@ class WeighingCoordinator:
     # Optional hardware plugins (Task T4.1.1, ``20-3``)
     # ------------------------------------------------------------------
     async def start_plugins(self) -> None:
-        """Read ``scale_configs`` and start the enabled devices.
+        """Read ``scale_configs``/``cameras`` and start the enabled devices.
 
-        Called when the weighing screen opens. A missing configuration row or a
-        dead device never blocks the operator: the manager keeps that plugin
-        disabled and logs the reason (``20-3-weighbridge-hardware.md``).
+        Called when the weighing screen opens. A missing configuration row, an
+        empty ``cameras`` table, or a dead device never blocks the operator: the
+        manager keeps that plugin disabled and logs the reason
+        (``20-3-weighbridge-hardware.md``).
         """
         try:
             config = await asyncio.to_thread(self.logic.read_plugin_config)
+            cameras = await asyncio.to_thread(self.logic.read_camera_specs)
             self._plugin_config = dict(config)
-            active = await asyncio.to_thread(self.plugins.apply_config, config)
+            self._camera_specs = tuple(cameras)
+            active = await asyncio.to_thread(
+                partial(
+                    self.plugins.apply_config,
+                    self._plugin_config,
+                    cameras=self._camera_specs,
+                )
+            )
             await asyncio.to_thread(self.plugins.start)
         except Exception:  # noqa: BLE001 - optional devices never block a ticket
             logger.exception("Plugin perangkat keras gagal dijalankan")
+            self._camera_specs = ()
+            self.state.set_camera_available(False)
+            self._refresh_ui()
             return
+        self.state.set_camera_available(self._camera_enabled())
+        self.sync_cameras()
+        self._refresh_ui()
         logger.info(
             "Plugin perangkat keras aktif pada layar penimbangan: %s",
             ", ".join(active) or "(tidak ada)",
         )
+
+    def _camera_enabled(self) -> bool:
+        """``True`` when the CCTV plugin is on and a camera can be used."""
+        if not self._plugin_config:
+            return False
+        if not bool(self._plugin_config.get(CAMERA_CONFIG_FLAG)):
+            return False
+        return any(spec.is_usable for spec in self._camera_specs)
+
+    @property
+    def camera_specs(self) -> tuple[CameraSpec, ...]:
+        """Cameras configured for this station (``cameras`` table)."""
+        return self._camera_specs
+
+    def sync_cameras(self) -> None:
+        """Publish the camera roles that fire at the active weighing stage.
+
+        ``DO`` (Surat Jalan) usually only fires at Timbang 1, so the preview
+        panel shows the cards of the current stage instead of every camera of
+        the station.
+        """
+        if not self.state.camera_available:
+            self.state.set_camera_roles(())
+            return
+        specs = self.plugins.cameras_for_stage(self.state.camera_stage)
+        self.state.set_camera_roles(spec.role for spec in specs)
 
     def stop_plugins(self) -> None:
         """Stop every plugin (window close); shutdown stays best effort."""
@@ -290,52 +365,53 @@ class WeighingCoordinator:
         ticket_no: str,
         plate_number: str,
     ) -> None:
-        """Snapshot the CCTV and open the gate of a freshly saved ticket.
+        """Snapshot the CCTV cameras and open the gate of a freshly saved ticket.
 
         Both steps are optional: when the devices are disabled nothing appears,
         and a failure only produces a soft ``state.plugin_notice``.
         """
         notices: list[str] = []
-        snapshot = await self._capture_snapshot(stage, ticket_no, plate_number)
-        if snapshot:
-            await self._store_snapshot(stage, ticket_no, snapshot, notices)
+        snapshots = await self._capture_snapshots(stage, ticket_no, plate_number)
+        if snapshots:
+            await self._store_snapshots(stage, ticket_no, snapshots, notices)
         await self._open_gate(stage, ticket_no, plate_number, notices)
         if not notices:
             return
         self.state.set_plugin_notice(" ".join(notices))
         self._refresh_ui()
 
-    async def _capture_snapshot(
+    async def _capture_snapshots(
         self,
         stage: str,
         ticket_no: str,
         plate_number: str,
-    ) -> str:
-        """Return the relative snapshot path, or ``""`` when unavailable."""
+    ) -> dict[str, str]:
+        """Return ``{role: relative_path}`` of the cameras of ``stage``."""
         try:
-            return await self.plugins.capture_snapshot(
+            return await self.plugins.capture_snapshots(
                 stage=stage,
                 ticket_no=ticket_no,
                 plate_number=plate_number,
             )
         except Exception:  # noqa: BLE001 - an optional device is never fatal
             logger.exception("Pengambilan snapshot CCTV gagal dijalankan")
-            return ""
-    async def _store_snapshot(
+            return {}
+
+    async def _store_snapshots(
         self,
         stage: str,
         ticket_no: str,
-        relative_path: str,
+        paths: dict[str, str],
         notices: list[str],
     ) -> None:
-        """Attach the snapshot path of ``stage`` to the saved ticket."""
+        """Attach the snapshot paths of ``stage`` to the saved ticket."""
         label = STAGE_LABELS.get(stage, stage)
         try:
             stored = await asyncio.to_thread(
                 partial(
-                    self.logic.attach_cctv_snapshot,
+                    self.logic.attach_snapshots,
                     ticket_no,
-                    relative_path,
+                    paths,
                     stage=stage,
                 )
             )
@@ -353,7 +429,9 @@ class WeighingCoordinator:
             return
         if stored:
             notices.append(
-                SNAPSHOT_STORED_MESSAGE.format(stage=label, path=stored)
+                SNAPSHOT_STORED_MESSAGE.format(
+                    stage=label, roles=", ".join(sorted(stored))
+                )
             )
             return
         # ``_mutate()`` published a red message while the ticket is saved, so
@@ -436,10 +514,14 @@ class WeighingCoordinator:
             logger.warning("Tahap penimbangan tidak dikenal: %s", stage)
             return
         self.state.clear_messages()
+        self.state.set_camera_stage(self.state.stage)
+        self.sync_cameras()
         if self.state.is_stage_out:
             self.logic.update_live_preview()
             self._run_background(self.perform_refresh_queue)
         self._refresh_ui()
+        if self.state.camera_auto:
+            self.refresh_camera_preview()
 
     def update_field(self, name: str, value: str | None) -> None:
         """Store one form entry and refresh the live preview."""
@@ -673,6 +755,91 @@ class WeighingCoordinator:
         return ""
 
     # ------------------------------------------------------------------
+    # On screen CCTV preview (Task 5.4.2)
+    # ------------------------------------------------------------------
+    def refresh_camera_preview(self) -> None:
+        """Event entry: grab one preview frame per role without blocking."""
+        self._run_background(self.perform_camera_preview)
+
+    async def perform_camera_preview(self) -> None:
+        """Paint the newest frame of every camera role of the active stage.
+
+        The grabs run in a worker thread through the plugin manager, so the
+        single Flet thread keeps responding. A dead camera only fills its own
+        ``state.camera_errors`` entry: the ticket form and
+        ``state.error_message`` stay untouched (``20-3-weighbridge-hardware.md``).
+        """
+        if self.state.camera_busy:
+            return
+        if not self.state.camera_available:
+            return
+        if self.state.is_busy or not self.state.camera_roles:
+            return
+        before = self.state.signature()
+        self.state.camera_busy = True
+        try:
+            for role in self.state.camera_roles:
+                await self._capture_preview(role)
+        finally:
+            self.state.camera_busy = False
+        if self.state.signature() != before:
+            self._refresh_ui()
+
+    async def _capture_preview(self, role: str) -> None:
+        """Store one preview frame of ``role`` (or its soft error)."""
+        try:
+            payload = await self.plugins.preview_frame(
+                stage=self.state.camera_stage,
+                role=role,
+            )
+        except Exception:  # noqa: BLE001 - a preview never fails a ticket
+            logger.exception("Pratinjau kamera CCTV gagal diambil")
+            payload = b""
+        if payload:
+            self.state.apply_camera_frame(role, payload, datetime.now())
+            return
+        self.state.set_camera_error(role, CAMERA_PREVIEW_FAILED_MESSAGE)
+
+    def set_camera_auto(self, enabled: bool) -> None:
+        """Turn the automatic preview refresh on or off from the switch."""
+        self.state.set_camera_auto(enabled)
+        if self.state.camera_auto:
+            self.start_camera_sync()
+            self.refresh_camera_preview()
+        else:
+            self.stop_camera_sync()
+        self._refresh_ui()
+
+    def start_camera_sync(self) -> None:
+        """Schedule the preview refresh loop when it is not running yet."""
+        if self._camera_running or not self.state.camera_available:
+            return
+        self._camera_running = True
+        self._run_background(self._camera_loop)
+
+    def stop_camera_sync(self) -> None:
+        """Stop the preview refresh loop (idempotent)."""
+        self._camera_running = False
+        self.state.set_camera_auto(False)
+
+    async def _camera_loop(self) -> None:
+        """Refresh the preview frame every ``camera_interval_s`` seconds."""
+        try:
+            while self._camera_running and not self.app.is_closing:
+                await asyncio.sleep(self.camera_interval_s)
+                if not self._camera_running:
+                    break
+                if self.state.needs_close_decision:
+                    continue
+                if self.state.needs_void_decision:
+                    continue
+                await self.perform_camera_preview()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._camera_running = False
+
+    # ------------------------------------------------------------------
     # Live refresh task
     # ------------------------------------------------------------------
     def start_live_sync(self) -> None:
@@ -705,8 +872,9 @@ class WeighingCoordinator:
             self._live_running = False
 
     def handle_close(self) -> None:
-        """Stop the polling task and the plugins when the window closes."""
+        """Stop the polling task, the preview loop, and the plugins."""
         self.stop_live_sync()
+        self.stop_camera_sync()
         self.stop_plugins()
 
     # ------------------------------------------------------------------

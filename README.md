@@ -50,6 +50,10 @@ pernah dicetak ke log; URL database selalu dimasking menjadi
 | `DATABASE_ECHO` | `true` hanya saat debugging query SQLAlchemy |
 | `SCALE_COM_PORT` | Port serial indikator timbangan (mis. `COM3`); kosong = mode Simulator |
 | `SCALE_BAUDRATE` | Baudrate indikator (default `9600`) |
+| `SCALE_DATA_BITS` | Jumlah data bit UART: `5`-`8` (default `8`) |
+| `SCALE_PARITY` | Parity UART: `N`/`E`/`O`/`M`/`S` (default `N`) |
+| `SCALE_STOP_BITS` | Stop bit: `1`/`1.5`/`2` (default `1`; `1.5` hanya dengan 5 data bit) |
+| `SCALE_FLOW_CONTROL` | Handshake serial: `NONE`/`XONXOFF`/`RTSCTS`/`DSRDTR` (default `NONE`) |
 | `SCALE_SIMULATOR` | `true` memaksa mode Simulator walau `SCALE_COM_PORT` diisi |
 | `BACKUP_DIR` | Folder tujuan **File > Export Backup Data**; kosong = `<proyek>/backups` |
 
@@ -58,6 +62,25 @@ pernah dicetak ke log; URL database selalu dimasking menjadi
 > hanya membuat status header menjadi `Indikator terputus` dan port dicoba ulang
 > otomatis. Tanpa `SCALE_COM_PORT` aplikasi berjalan memakai **mode Simulator**
 > (berat tetap `14.520,00 kg`) agar bisa dikembangkan tanpa alat fisik.
+
+> **Konfigurasi Port COM/Baudrate.** Port yang dipakai adalah baris tabel
+> `scale_configs` yang disimpan dari menu **Settings > Indikator Timbangan
+> (RS232)**; variabel `SCALE_COM_PORT`/`SCALE_BAUDRATE` hanya *fallback* bila
+> tabel tersebut belum pernah diisi (mis. instalasi baru). Setelah tombol
+> **Simpan Pengaturan** ditekan, pembaca indikator di-*reload* otomatis
+> (`AppCoordinator.apply_scale_config`) sehingga Port COM/Baudrate baru langsung
+> terpakai **tanpa menutup aplikasi**; `SCALE_SIMULATOR=true` tetap memaksa mode
+> Simulator saat pengembangan.
+>
+> **Format frame UART.** Selain port dan baudrate, menu Settings menyediakan
+> pilihan **Data Bits, Parity, Stop Bits,** dan **Flow Control** yang dipetakan
+> langsung ke `pyserial` (`bytesize`, `parity`, `stopbits`, `xonxoff`/`rtscts`/
+> `dsrdtr`). Nilai default `8-N-1` tanpa handshake cocok untuk mayoritas
+> indikator modern; indikator lama yang memakai **7-E-1** cukup memilih
+> Data Bits `7` + Parity `Even (E)`. Kombinasi tidak sah (mis. stop bit `1.5`
+> dengan 7 data bit, atau flow control tanpa kabel handshake) ditolak di layer
+> Logic dengan pesan Bahasa Indonesia, dan nilai `.env` yang tidak dikenal
+> diabaikan (aplikasi tetap berjalan dengan default 8-N-1).
 
 ## 3. Menyiapkan Database
 
@@ -87,6 +110,12 @@ uv run alembic -x database_url=postgresql+psycopg://user:pass@host:5432/dbname u
 
 > Revisi pertama `ac8d5408c828` (Task 0.1.2) membuat tabel `users`,
 > `scale_configs`, dan `audit_logs` beserta index dan `CHECK` constraint-nya.
+>
+> **Guard revisi skema (Task 5.5.2).** Saat start, `main()` memanggil
+> `core.database.verify_schema_revision()`. Bila database belum dimigrasikan atau
+> masih tertinggal dari head saat ini (`c1a2b3d4e5f6`), aplikasi menampilkan
+> dialog **"Skema Database Tidak Sesuai"** dan berhenti sebelum satu pun menu
+> dibuka. Jalankan `uv run alembic upgrade head`, lalu buka aplikasi kembali.
 
 ### Seeder Akun Administrator Awal
 
@@ -147,6 +176,98 @@ Alur awal aplikasi (Task 0.2.1):
 
    > Perubahan **Port COM/Baudrate** dipakai pada penjalanan aplikasi berikutnya,
    > karena port dibuka sekali saat *startup*.
+
+### Kamera Berbasis Peran: PLATE, LOAD, DO (Task 5.5.2)
+
+Mulai revisi `c1a2b3d4e5f6`, konfigurasi kamera tidak lagi berupa pasangan kolom
+**Sumber Kamera Masuk/Keluar** di `scale_configs`, melainkan daftar baris pada
+tabel `cameras`. Menu **Settings** mengelolanya pada kartu **Kamera Per Peran
+(PLATE / LOAD / DO)**:
+
+| Peran | Fungsi | Pemicu bawaan |
+| --- | --- | --- |
+| **PLATE** | Memotret plat nomor kendaraan. | `BOTH` |
+| **LOAD** | Memotret bak/muatan untuk bukti visual barang. | `BOTH` |
+| **DO** | Memotret Surat Jalan (DO) yang diserahkan pengemudi. | `IN` |
+
+Kolom `trigger_stage` (`IN`/`OUT`/`BOTH`) menentukan tahap penimbangan saat
+snapshot diambil otomatis; satu peran hanya boleh punya satu baris (`role`
+unik). Snapshot tersimpan di `weighing_ticket_photos` sebagai path relatif
+terhadap `BASE_IMAGE_URL`, sehingga laporan tetap bisa menampilkan foto lama
+meski URL kamera berubah.
+
+### Sumber Kamera CCTV (HTTP, RTSP/RTMP, Webcam)
+
+Menu **Settings > Hardware Plugins** menerima tiga keluarga sumber kamera pada
+kolom **Sumber** setiap kamera peran:
+
+| Bentuk | Contoh |
+| --- | --- |
+| Snapshot HTTP tanpa login | `http://192.168.1.10/snapshot.jpg` |
+| Snapshot HTTP + Basic/Digest | `http://admin:Sandi123@192.168.1.64/ISAPI/Streaming/channels/101/picture` |
+| Kanal RTSP/RTMP DVR/NVR | `rtsp://admin:Sandi123@192.168.1.64:554/Streaming/Channels/101` |
+| Kamera lokal laptop | `webcam:0` (indeks `0`-`16`, alias `device:0`) |
+
+Contoh path snapshot per merek (ganti `<user>`, `<pass>`, `<ip>`):
+
+| Merek | Contoh |
+| --- | --- |
+| Hikvision | `http://<user>:<pass>@<ip>/ISAPI/Streaming/channels/101/picture` |
+| Dahua | `http://<user>:<pass>@<ip>/cgi-bin/snapshot.cgi?channel=1` |
+| Axis | `http://<user>:<pass>@<ip>/axis-cgi/jpg/image.cgi` |
+| Uniview (RTSP) | `rtsp://<user>:<pass>@<ip>:554/media/video1` |
+
+> **Paket opsional.** Jalur HTTP memakai `urllib` bawaan Python; jalur
+> RTSP/RTMP dan `webcam:<n>` memerlukan OpenCV. Pasang dengan
+> `uv sync --extra cameras` (`opencv-python` — Apache 2.0/MIT sehingga bebas
+> dipakai komersial maupun internal). Bila paket belum terpasang, hanya sumber
+> HTTP yang berfungsi dan sumber lain ditolak dengan pesan
+> `uv sync --extra cameras`.
+>
+> **Catatan operasional.** Kamera mati, URL salah, atau kredensial DVR yang
+> ditolak **tidak menggagalkan penimbangan**: plugin hanya mencatat peringatan
+> log dan transaksi tetap tersimpan tanpa foto. Kredensial DVR tersimpan sebagai
+> teks biasa pada kolom `cameras.source`, jadi batasi akses menu Settings ke
+> Admin/Supervisor. `webcam:0` mengunci kamera laptop selama handle terbuka —
+> tutup layar penimbangan agar kamera bisa dipakai aplikasi lain. DVR umumnya
+> membatasi 2-4 sesi RTSP bersamaan, sehingga kamera PLATE/LOAD/DO sebaiknya
+> memakai kanal berbeda pada DVR yang sama.
+
+### Pratinjau Kamera di Layar Penimbangan (Task 5.4.2)
+
+Layar **Transaksi > Penimbangan** menampilkan kartu **Pratinjau Kamera CCTV**
+tepat di bawah indikator timbangan, berisi satu frame JPEG untuk setiap kamera
+peran (`PLATE`/`LOAD`/`DO`) yang terpicu pada tahap penimbangan aktif — kamera
+`IN`/`BOTH` tampil saat Timbang 1, kamera `OUT`/`BOTH` saat Timbang 2:
+
+| Kontrol | Fungsi |
+| --- | --- |
+| **Ambil Gambar** | Mengambil satu frame dari seluruh kamera tahap aktif saat tombol ditekan. |
+| **Auto (1 detik)** | Memperbarui pratinjau otomatis tiap satu detik selama layar terbuka. |
+| **Status** | Jam pengambilan terakhir + peran kamera (`Diperbarui 09:15:30 · Kamera PLATE`). |
+
+> **Tanpa video langsung.** Flet 1.x hanya bisa menampilkan gambar, bukan
+> RTSP/RTMP/MJPEG, sehingga pratinjau berupa **snapshot JPEG** yang diperbarui
+> berkala (realistis 1-3 frame per detik, bergantung kecepatan kamera/DVR).
+
+- Pratinjau **tidak menulis berkas** ke `BASE_IMAGE_URL`; foto tiket tetap hanya
+  diambil sekali saat Timbang 1/Timbang 2 disimpan.
+- Pratinjau memakai sesi kamera yang **sama** dengan snapshot tiket (handle
+  OpenCV di-cache per URL), jadi tidak menambah sesi DVR — tetapi kamera tetap
+  "dipegang" selama layar penimbangan terbuka.
+- Pratinjau otomatis **berhenti sementara** ketika tiket sedang disimpan atau
+  dialog Zero-Net/VOID terbuka, agar tidak berebut frame dengan snapshot tiket.
+- Kartu pratinjau hanya tampil bila **Plugin CCTV** aktif dan minimal satu kamera
+  peran punya sumber terisi. Kamera mati hanya memunculkan pesan kuning
+  *"Pratinjau kamera gagal diambil…"* di bawah gambar; frame terakhir tetap
+  terlihat dan **transaksi tidak pernah gagal** karena kamera.
+- Interval pratinjau berupa konstanta `CAMERA_PREVIEW_INTERVAL_S` (1,0 detik,
+  minimum 0,3 detik) dan belum dapat diubah dari menu Settings.
+- Tile pratinjau memakai `ft.Image(gapless_playback=True)`: frame terakhir tetap
+  tampil selama data URI berikutnya didekode, sehingga pratinjau **tidak
+  berkedip** tiap satu detik. Bila jeda antar-frame terasa berat, kecilkan
+  `capture_width`/`capture_height` dan `jpeg_quality` kamera di **Settings >
+  Kamera per Peran** agar payload base64 tiap frame lebih ringan.
 
 ### Fitur Menu `File` Baru (Task 1.2.1)
 

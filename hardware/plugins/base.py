@@ -24,6 +24,11 @@ from datetime import datetime
 from typing import Any, Final
 
 from core.exceptions import PluginError
+from hardware.plugins.camera_spec import (
+    CAMERA_ROLE_PLATE,
+    CameraSpec,
+    camera_specs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +65,7 @@ PLUGIN_LABELS: Final[dict[str, str]] = {
 # ``scale_configs`` columns read by ``HardwarePluginManager.apply_config()``
 # (``cctv_enabled``, ``gate_endpoint_url``, ``rfid_anpr_endpoint``, ...).
 PLUGIN_CONFIG_KEYS: Final[dict[str, tuple[str, ...]]] = {
-    PLUGIN_CCTV: (
-        "cctv_enabled",
-        "cctv_in_url",
-        "cctv_out_url",
-        "base_image_url",
-    ),
+    PLUGIN_CCTV: ("cctv_enabled", "base_image_url"),
     PLUGIN_GATE: ("gate_enabled", "gate_endpoint_url"),
     PLUGIN_RFID_ANPR: ("rfid_anpr_enabled", "rfid_anpr_endpoint"),
 }
@@ -114,6 +114,7 @@ class PluginRequest:
     stage: str = ""
     ticket_no: str = ""
     plate_number: str = ""
+    role: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,19 +290,27 @@ class HardwarePluginManager:
             return config.get(key, default)
         return getattr(config, key, default)
 
-    def apply_config(self, config: Any) -> tuple[str, ...]:
+    def apply_config(
+        self,
+        config: Any,
+        *,
+        cameras: Iterable[Any] | None = None,
+    ) -> tuple[str, ...]:
         """Copy the ``scale_configs`` plugin flags onto the plugins.
 
         ``config`` is either the ORM ``ScaleConfig`` row or a plain mapping, so
         the tests (and a future JSON settings file) can drive it directly. A
-        missing attribute means *disabled* with an empty endpoint.
+        missing attribute means *disabled* with an empty endpoint. ``cameras``
+        carries the ``cameras`` rows (or their
+        :class:`~hardware.plugins.camera_spec.CameraSpec` projections), which
+        replaced the fixed ``cctv_in_url``/``cctv_out_url`` pair when the
+        role based cameras arrived (``20-1-app-blueprint.md``).
         """
         cctv = self.get(PLUGIN_CCTV)
         if cctv is not None:
             cctv.configure(
                 enabled=bool(self._config_value(config, "cctv_enabled", False)),
-                in_url=_as_text(self._config_value(config, "cctv_in_url")),
-                out_url=_as_text(self._config_value(config, "cctv_out_url")),
+                cameras=camera_specs(cameras or ()),
                 storage_root=_as_text(
                     self._config_value(config, "base_image_url")
                 ),
@@ -423,10 +432,11 @@ class HardwarePluginManager:
         self,
         *,
         stage: str,
+        role: str = CAMERA_ROLE_PLATE,
         ticket_no: str = "",
         plate_number: str = "",
     ) -> str:
-        """Return the relative snapshot path; ``""`` when skipped or failed."""
+        """Return the relative snapshot path; empty when skipped or failed."""
         outcome = await self.run(
             PLUGIN_CCTV,
             PluginRequest(
@@ -434,9 +444,93 @@ class HardwarePluginManager:
                 stage=stage,
                 ticket_no=ticket_no,
                 plate_number=plate_number,
+                role=role,
             ),
         )
         return outcome.value if outcome.success else ""
+
+    async def capture_snapshots(
+        self,
+        *,
+        stage: str,
+        ticket_no: str = "",
+        plate_number: str = "",
+    ) -> dict[str, str]:
+        """Capture every usable camera at ``stage`` as ``{role: path}``.
+
+        A dead camera only drops its own entry: the remaining roles are still
+        captured and the ticket is saved as usual
+        (``20-3-weighbridge-hardware.md``).
+        """
+        paths: dict[str, str] = {}
+        for spec in self.cameras_for_stage(stage):
+            path = await self.capture_snapshot(
+                stage=stage,
+                role=spec.role,
+                ticket_no=ticket_no,
+                plate_number=plate_number,
+            )
+            if path:
+                paths[spec.role] = path
+        return paths
+
+    def configured_cameras(self) -> tuple[CameraSpec, ...]:
+        """Return the cameras configured on the CCTV plugin (``()`` if none)."""
+        plugin = self.get(PLUGIN_CCTV)
+        specs = getattr(plugin, "cameras", ()) if plugin is not None else ()
+        return tuple(specs or ())
+
+    def cameras_for_stage(self, stage: str) -> tuple[CameraSpec, ...]:
+        """Return the **enabled** cameras that must fire at ``stage``."""
+        plugin = self.get(PLUGIN_CCTV)
+        if plugin is None or not plugin.is_enabled:
+            return ()
+        lister = getattr(plugin, "cameras_for_stage", None)
+        if not callable(lister):
+            return ()
+        try:
+            return tuple(lister(stage) or ())
+        except (PluginError, ValueError) as exc:
+            logger.warning("Daftar kamera tahap %s gagal dibaca: %s", stage, exc)
+            return ()
+
+    async def preview_frame(
+        self,
+        *,
+        stage: str,
+        role: str = CAMERA_ROLE_PLATE,
+    ) -> bytes:
+        """Return one JPEG frame of ``role`` for the on screen CCTV preview.
+
+        The preview is a diagnostic view of the weighing screen, never a ticket
+        action: it writes no file, and a missing, disabled, or unreachable
+        camera simply returns ``b""`` instead of raising
+        (``20-3-weighbridge-hardware.md``). The camera handle is shared with
+        :meth:`capture_snapshot`, so the preview does not open an extra DVR
+        session.
+        """
+        plugin = self.get(PLUGIN_CCTV)
+        if plugin is None:
+            logger.debug("Pratinjau CCTV dilewati: plugin tidak terdaftar")
+            return b""
+        if not plugin.is_enabled:
+            logger.debug("Pratinjau CCTV dilewati: plugin dinonaktifkan")
+            return b""
+        snapshot = getattr(plugin, "snapshot_bytes", None)
+        if not callable(snapshot):
+            logger.warning("Plugin CCTV tidak mendukung pratinjau frame")
+            return b""
+        try:
+            payload = await snapshot(stage, role)
+        except (PluginError, ValueError) as exc:
+            logger.warning("Pratinjau CCTV gagal: %s", exc)
+            plugin.record_error(str(exc) or ERROR_PLUGIN_UNEXPECTED)
+            return b""
+        except Exception:  # noqa: BLE001 - the preview is never fatal
+            logger.exception("Kesalahan tak terduga saat mengambil pratinjau CCTV")
+            plugin.record_error(ERROR_PLUGIN_UNEXPECTED)
+            return b""
+        return payload or b""
 
     async def open_gate(
         self,

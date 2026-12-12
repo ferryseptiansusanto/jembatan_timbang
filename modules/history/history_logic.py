@@ -47,6 +47,10 @@ from modules.history.history_state import (
     GROUP_PERIOD,
     PHOTO_KIND_DO,
     PHOTO_KIND_LABELS,
+    PHOTO_KIND_LOAD_IN,
+    PHOTO_KIND_LOAD_OUT,
+    PHOTO_KIND_PLATE_IN,
+    PHOTO_KIND_PLATE_OUT,
     PHOTO_KINDS,
     STATUS_CLOSED,
     STATUS_LABELS,
@@ -72,6 +76,7 @@ __all__ = [
     "HistoryLogic",
     "build_date_bounds",
     "build_export_file_name",
+    "build_photo_paths",
     "build_recap_summary",
     "build_receipt",
     "build_ticket_row",
@@ -79,6 +84,7 @@ __all__ = [
     "normalise_plate_filter",
     "parse_date_text",
     "parse_optional_int",
+    "photo_kind_of",
     "recap_group_key",
     "resolve_photo_source",
 ]
@@ -227,6 +233,57 @@ def _decimal(value: Decimal | None) -> Decimal | None:
     return None if value is None else Decimal(value)
 
 
+# ``weighing_ticket_photos`` role/stage/source values (mirrors
+# ``models.transaction.PhotoRole``/``PhotoStage``/``PhotoSource``).
+PHOTO_ROLE_DO: Final = "DO"
+PHOTO_SOURCE_CAMERA: Final = "CAMERA"
+PHOTO_SOURCE_UPLOAD: Final = "UPLOAD"
+PHOTO_KIND_BY_ROLE_STAGE: Final[dict[tuple[str, str], str]] = {
+    ("PLATE", "IN"): PHOTO_KIND_PLATE_IN,
+    ("PLATE", "OUT"): PHOTO_KIND_PLATE_OUT,
+    ("LOAD", "IN"): PHOTO_KIND_LOAD_IN,
+    ("LOAD", "OUT"): PHOTO_KIND_LOAD_OUT,
+}
+# The Surat Jalan may exist twice: the operator upload is the document kept on
+# file, so it wins over the camera snapshot of the same slot.
+PHOTO_PREFERRED_SOURCE: Final[dict[str, str]] = {
+    PHOTO_KIND_DO: PHOTO_SOURCE_UPLOAD,
+}
+
+
+def photo_kind_of(role: str, stage: str) -> str:
+    """Return the preview kind of one ``(role, stage)`` photo slot."""
+    if role == PHOTO_ROLE_DO:
+        return PHOTO_KIND_DO
+    return PHOTO_KIND_BY_ROLE_STAGE.get((role, stage), "")
+
+
+def build_photo_paths(ticket: WeighingTicket) -> dict[str, str]:
+    """Map the ``TicketPhoto`` rows of ``ticket`` onto :data:`PHOTO_KINDS`.
+
+    ``20-1-app-blueprint.md`` stores one file per ``(role, stage, source)``
+    slot, so the history screen resolves the preview path per kind instead of
+    reading a fixed column. A row without a role/stage combination known to
+    this module is ignored, which keeps a hand edited database harmless.
+    """
+    paths: dict[str, str] = {}
+    preferred: dict[str, bool] = {}
+    for photo in ticket.photos or ():
+        role = _enum_value(photo.role).upper()
+        stage = _enum_value(photo.stage).upper()
+        kind = photo_kind_of(role, stage)
+        path = (photo.path or "").strip()
+        if not kind or not path:
+            continue
+        wanted = PHOTO_PREFERRED_SOURCE.get(kind, PHOTO_SOURCE_CAMERA)
+        is_preferred = _enum_value(photo.source).upper() == wanted
+        if kind in paths and (preferred.get(kind, False) or not is_preferred):
+            continue
+        paths[kind] = path
+        preferred[kind] = is_preferred
+    return paths
+
+
 def build_ticket_row(ticket: WeighingTicket) -> TicketRow:
     """Convert a ``WeighingTicket`` into the read-only ``TicketRow``."""
     return TicketRow(
@@ -251,9 +308,7 @@ def build_ticket_row(ticket: WeighingTicket) -> TicketRow:
         is_manual_weight=bool(ticket.is_manual_weight),
         is_zero_net=bool(ticket.is_zero_net),
         is_overridden=ticket.override_by is not None,
-        do_photo_path=ticket.do_photo_path or "",
-        cctv_in_path=ticket.cctv_in_path or "",
-        cctv_out_path=ticket.cctv_out_path or "",
+        photo_paths=build_photo_paths(ticket),
     )
 
 

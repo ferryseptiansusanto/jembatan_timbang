@@ -14,7 +14,7 @@ from typing import Any
 import flet as ft
 import pytest
 
-from core import app_coordinator, permissions, shell_state, theme
+from core import app_coordinator, database, permissions, shell_state, theme
 from core.app_coordinator import (
     FILE_ACTION_CHANGE_PASSWORD,
     FILE_ACTION_EXIT,
@@ -24,8 +24,10 @@ from core.app_coordinator import (
     LOCKED_MENU_TITLE,
     LOCKED_MENU_TOOLTIP,
     NO_OPERATOR_TEXT,
+    SCHEMA_GUARD_TITLE,
     AppCoordinator,
 )
+from core.exceptions import DatabaseConnectionError, MigrationError
 
 FILE_ACTION_ORDER = (
     FILE_ACTION_CHANGE_PASSWORD,
@@ -397,5 +399,62 @@ def test_core_never_imports_feature_modules() -> None:
 
     assert "from modules" not in source
     assert "import modules" not in source
+
+
+def test_guard_schema_revision_accepts_a_current_schema(
+    app_coordinator: AppCoordinator,
+    fake_page: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        database,
+        "verify_schema_revision",
+        lambda: calls.append("verify_schema_revision"),
+    )
+
+    assert app_coordinator.guard_schema_revision() is True
+    assert calls == ["verify_schema_revision"]
+    assert fake_page.dialogs == []
+
+
+def test_guard_schema_revision_blocks_a_stale_schema(
+    app_coordinator: AppCoordinator,
+    fake_page: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = "Skema database masih revisi 'b7f1c2d3e4a5'."
+
+    def fake_verify() -> None:
+        raise MigrationError(message)
+
+    monkeypatch.setattr(database, "verify_schema_revision", fake_verify)
+
+    assert app_coordinator.guard_schema_revision() is False
+
+    dialog = fake_page.last_dialog
+    assert isinstance(dialog, ft.AlertDialog)
+    assert dialog.title == SCHEMA_GUARD_TITLE
+    assert dialog.content.value == message
+
+
+def test_guard_schema_revision_blocks_an_unreachable_database(
+    app_coordinator: AppCoordinator,
+    fake_page: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    message = "Gagal terhubung ke database PostgreSQL."
+
+    def fake_verify() -> None:
+        raise DatabaseConnectionError(message)
+
+    monkeypatch.setattr(database, "verify_schema_revision", fake_verify)
+
+    assert app_coordinator.guard_schema_revision() is False
+
+    dialog = fake_page.last_dialog
+    assert isinstance(dialog, ft.AlertDialog)
+    assert dialog.title == SCHEMA_GUARD_TITLE
+    assert dialog.content.value == message
 
 

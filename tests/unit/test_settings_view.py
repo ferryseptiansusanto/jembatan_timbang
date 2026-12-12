@@ -19,12 +19,20 @@ from modules.settings import settings_view
 from modules.settings.settings_coordinator import SettingsCoordinator
 from modules.settings.settings_state import (
     BAUDRATE_OPTIONS,
+    DATA_BITS_OPTIONS,
     EMPTY_VALUE_DISPLAY,
     FIELD_BAUDRATE,
     FIELD_COM_PORT,
+    FIELD_DATA_BITS,
+    FIELD_FLOW_CONTROL,
+    FIELD_PARITY,
+    FIELD_STOP_BITS,
+    FLOW_CONTROL_OPTIONS,
+    PARITY_OPTIONS,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
+    STOP_BITS_OPTIONS,
     SettingsState,
 )
 from tests.fakes import SETTINGS_FORM, StubSettingsLogic
@@ -37,6 +45,17 @@ REMOVED_FLET_0X_APIS = (
     "ft.alignment.",
     "ft.padding.",
     "page.show_snack_bar(",
+)
+
+# The serial frame parameters are rendered as dropdowns, not text fields.
+DROPDOWN_FIELDS = frozenset(
+    {
+        FIELD_BAUDRATE,
+        FIELD_DATA_BITS,
+        FIELD_PARITY,
+        FIELD_STOP_BITS,
+        FIELD_FLOW_CONTROL,
+    }
 )
 
 
@@ -52,13 +71,26 @@ def test_build_panel_renders_every_input(view: Any) -> None:
     assert isinstance(root, ft.Container)
     assert view.root is root
     for name in SETTINGS_FORM:
-        if name == FIELD_BAUDRATE:
-            assert isinstance(view.baudrate_dropdown, ft.Dropdown)
+        if name in DROPDOWN_FIELDS:
+            assert isinstance(view.dropdown(name), ft.Dropdown)
             continue
         assert isinstance(view.field(name), ft.TextField)
     assert view.baudrate_dropdown.options
     assert len(view.baudrate_dropdown.options) == len(BAUDRATE_OPTIONS)
     assert view.save_button.disabled is False
+
+
+def test_build_panel_offers_the_uart_frame_selectors(view: Any) -> None:
+    view.build_panel()
+
+    assert len(view.data_bits_dropdown.options) == len(DATA_BITS_OPTIONS)
+    assert len(view.parity_dropdown.options) == len(PARITY_OPTIONS)
+    assert len(view.stop_bits_dropdown.options) == len(STOP_BITS_OPTIONS)
+    assert len(view.flow_control_dropdown.options) == len(FLOW_CONTROL_OPTIONS)
+    parity_keys = {option.key for option in view.parity_dropdown.options}
+    assert parity_keys == {value for value, _ in PARITY_OPTIONS}
+    assert "E" in parity_keys
+    assert len(view.frame_dropdowns) == 4
 
 
 def test_panel_shows_the_state_values(
@@ -146,6 +178,59 @@ def test_baudrate_selection_is_delegated_to_the_coordinator(
     view.baudrate_dropdown.on_select(None)
 
     assert settings_state.baudrate == "19200"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        (FIELD_DATA_BITS, "7"),
+        (FIELD_PARITY, "E"),
+        (FIELD_STOP_BITS, "2"),
+        (FIELD_FLOW_CONTROL, "RTSCTS"),
+    ],
+)
+def test_frame_selection_is_delegated_to_the_coordinator(
+    view: Any,
+    settings_state: SettingsState,
+    field: str,
+    value: str,
+) -> None:
+    view.build_panel()
+    dropdown = view.frame_dropdown(field)
+    dropdown.value = value
+
+    dropdown.on_select(None)
+
+    assert getattr(settings_state, field) == value
+
+
+def test_frame_dropdowns_show_the_state_values(
+    view: Any,
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_values(
+        {**SETTINGS_FORM, FIELD_DATA_BITS: "7", FIELD_PARITY: "E"},
+        config_id=1,
+    )
+
+    view.build_panel()
+
+    assert view.data_bits_dropdown.value == "7"
+    assert view.parity_dropdown.value == "E"
+    assert view.stop_bits_dropdown.value == "1"
+    assert view.flow_control_dropdown.value == "NONE"
+
+
+def test_busy_state_disables_the_frame_dropdowns(
+    view: Any,
+    settings_state: SettingsState,
+) -> None:
+    settings_state.is_saving = True
+
+    view.build_panel()
+
+    for dropdown in view.frame_dropdowns:
+        assert dropdown.disabled is True
 
 
 def test_save_and_reload_buttons_delegate(

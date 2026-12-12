@@ -28,7 +28,11 @@ from core.app_coordinator import (
     AppCoordinator,
 )
 from core.exceptions import BackupError, WeighbridgeError
-from modules.settings.settings_logic import BackupResult, SettingsLogic
+from modules.settings.settings_logic import (
+    BackupResult,
+    ScaleConnection,
+    SettingsLogic,
+)
 from modules.settings.settings_state import SettingsState
 from modules.settings.settings_view import SettingsView
 
@@ -42,6 +46,10 @@ LOAD_FAILED_MESSAGE: Final = (
 SAVE_FAILED_MESSAGE: Final = (
     "Pengaturan timbangan gagal disimpan. Periksa kembali data yang dimasukkan."
 )
+RESTART_FAILED_MESSAGE: Final = (
+    "Pengaturan tersimpan, tetapi pembaca indikator gagal dimuat ulang. Periksa "
+    "Port COM, Baudrate, dan kabel indikator lalu simpan kembali."
+)
 BACKUP_FAILED_MESSAGE: Final = (
     "Backup data gagal dibuat. Periksa folder tujuan backup dan izin aksesnya."
 )
@@ -54,6 +62,18 @@ PASSWORD_SUCCESS_MESSAGE: Final = (
 NOT_LOGGED_IN_TITLE: Final = "Belum ada sesi"
 NOT_LOGGED_IN_MESSAGE: Final = (
     "Silakan login terlebih dahulu untuk membuka menu ini."
+)
+CAMERA_LOAD_FAILED_MESSAGE: Final = (
+    "Daftar kamera gagal dimuat dari database. Periksa koneksi server."
+)
+CAMERA_SAVE_FAILED_MESSAGE: Final = (
+    "Data kamera gagal disimpan. Periksa kembali kode, peran, dan sumber gambar."
+)
+CAMERA_DELETE_FAILED_MESSAGE: Final = (
+    "Kamera gagal dihapus. Muat ulang daftar kamera lalu coba lagi."
+)
+CAMERA_TEST_FAILED_MESSAGE: Final = (
+    "Uji koneksi kamera gagal dijalankan. Periksa sumber gambar dan jaringan."
 )
 
 
@@ -119,6 +139,14 @@ class SettingsCoordinator:
             self.state.error_message = LOAD_FAILED_MESSAGE
         finally:
             self.state.is_loading = False
+        try:
+            await asyncio.to_thread(self.logic.load_cameras)
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Daftar kamera gagal dimuat: %s", exc.__class__.__name__
+            )
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat memuat daftar kamera")
         self._refresh_ui()
 
     def reload_settings(self) -> None:
@@ -160,9 +188,12 @@ class SettingsCoordinator:
 
     async def perform_save(self) -> None:
         """Run ``SettingsLogic.save_settings`` without blocking the UI."""
+        saved = False
         try:
-            await asyncio.to_thread(
-                self.logic.save_settings, self.current_user_id
+            saved = bool(
+                await asyncio.to_thread(
+                    self.logic.save_settings, self.current_user_id
+                )
             )
         except (WeighbridgeError, ValueError) as exc:
             logger.warning(
@@ -174,7 +205,216 @@ class SettingsCoordinator:
             self.state.error_message = SAVE_FAILED_MESSAGE
         finally:
             self.state.is_saving = False
+        if saved:
+            await self.apply_scale_connection()
         self._refresh_ui()
+
+    # ------------------------------------------------------------------
+    # Camera per role editor (Task 5.5.2)
+    # ------------------------------------------------------------------
+    def load_cameras(self) -> None:
+        """Reload the ``cameras`` table in a worker thread."""
+        self._run_background(self.perform_load_cameras)
+
+    async def perform_load_cameras(self) -> None:
+        """Read every stored camera without blocking the Flet thread."""
+        try:
+            await asyncio.to_thread(self.logic.load_cameras)
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Daftar kamera gagal dimuat: %s", exc.__class__.__name__
+            )
+            self.state.error_message = str(exc) or CAMERA_LOAD_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat memuat daftar kamera")
+            self.state.error_message = CAMERA_LOAD_FAILED_MESSAGE
+        self._refresh_ui()
+
+    def select_camera(self, camera_id: int) -> None:
+        """Open one stored camera in the editor form."""
+        if self.state.is_camera_busy:
+            return
+        try:
+            self.logic.open_camera(camera_id)
+        except ValueError:
+            logger.warning("Kamera id=%s tidak ditemukan", camera_id)
+            return
+        self.state.clear_camera_messages()
+        self._refresh_ui()
+
+    def new_camera(self) -> None:
+        """Reset the editor to a blank ``Kamera Baru`` form."""
+        if self.state.is_camera_busy:
+            return
+        self.logic.new_camera()
+        self.state.clear_camera_messages()
+        self._refresh_ui()
+
+    def update_camera_input(self, name: str, value: str | None) -> None:
+        """Store one camera form edit (no database access)."""
+        try:
+            self.state.set_camera_input(name, value)
+        except ValueError:
+            logger.warning("Kolom kamera tidak dikenal: %s", name)
+            return
+        self._refresh_ui()
+
+    def update_camera_flag(self, name: str, enabled: bool) -> None:
+        """Store the ``enabled``/``preview`` switch of the camera editor."""
+        try:
+            self.state.set_camera_flag(name, enabled)
+        except ValueError:
+            logger.warning("Pilihan kamera tidak dikenal: %s", name)
+            return
+        self._refresh_ui()
+
+    def save_camera(self) -> None:
+        """Persist the camera form in a worker thread."""
+        if self.state.is_camera_busy:
+            return
+        self.state.is_camera_busy = True
+        self.state.clear_camera_messages()
+        self._refresh_ui()
+        self._run_background(self.perform_save_camera)
+
+    async def perform_save_camera(self) -> None:
+        """Run ``SettingsLogic.save_camera`` without blocking the UI."""
+        saved = False
+        try:
+            saved = bool(
+                await asyncio.to_thread(
+                    self.logic.save_camera, self.current_user_id
+                )
+            )
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning("Kamera gagal disimpan: %s", exc.__class__.__name__)
+            self.state.error_message = str(exc) or CAMERA_SAVE_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat menyimpan kamera")
+            self.state.error_message = CAMERA_SAVE_FAILED_MESSAGE
+        finally:
+            self.state.is_camera_busy = False
+        if saved:
+            await self.perform_load_cameras()
+            return
+        self._refresh_ui()
+
+    def delete_camera(self) -> None:
+        """Delete the selected camera in a worker thread."""
+        if self.state.is_camera_busy:
+            return
+        self.state.is_camera_busy = True
+        self.state.clear_camera_messages()
+        self._refresh_ui()
+        self._run_background(self.perform_delete_camera)
+
+    async def perform_delete_camera(self) -> None:
+        """Run ``SettingsLogic.delete_camera`` without blocking the UI."""
+        removed = False
+        try:
+            removed = bool(
+                await asyncio.to_thread(
+                    self.logic.delete_camera, self.current_user_id
+                )
+            )
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning("Kamera gagal dihapus: %s", exc.__class__.__name__)
+            self.state.error_message = str(exc) or CAMERA_DELETE_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat menghapus kamera")
+            self.state.error_message = CAMERA_DELETE_FAILED_MESSAGE
+        finally:
+            self.state.is_camera_busy = False
+        if removed:
+            await self.perform_load_cameras()
+            return
+        self._refresh_ui()
+
+    def test_camera_connection(self) -> None:
+        """Grab one frame from the camera in the form (``Uji Koneksi``)."""
+        if self.state.is_camera_busy:
+            return
+        self.state.is_camera_busy = True
+        self.state.clear_camera_messages()
+        self._refresh_ui()
+        self._run_background(self.perform_test_camera)
+
+    async def perform_test_camera(self) -> None:
+        """Await the asynchronous camera check and repaint the result."""
+        try:
+            await self.logic.test_camera_connection()
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning("Uji koneksi kamera gagal: %s", exc.__class__.__name__)
+            self.state.error_message = str(exc) or CAMERA_TEST_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat menguji kamera")
+            self.state.error_message = CAMERA_TEST_FAILED_MESSAGE
+        finally:
+            self.state.is_camera_busy = False
+        self._refresh_ui()
+
+    # ------------------------------------------------------------------
+    # Indicator reader (Port COM / Baudrate) bootstrap & live reload
+    # ------------------------------------------------------------------
+    def bootstrap_scale_reader(self) -> None:
+        """Start the indicator reader with the stored port (``main.py``).
+
+        The ``scale_configs`` row wins over ``.env``; ``SCALE_COM_PORT`` and
+        ``SCALE_BAUDRATE`` stay the fallback when the table is still empty. A
+        database failure must never block the start up, so it falls back to the
+        environment values (``20-1-app-blueprint.md``).
+        """
+        connection = self._read_connection_safely()
+        try:
+            self.app.restart_scale_reader(connection)
+        except ValueError as exc:
+            logger.warning(
+                "Konfigurasi indikator tersimpan tidak valid (%s); memakai .env",
+                exc,
+            )
+            self.app.restart_scale_reader(None)
+
+    async def apply_scale_connection(self) -> None:
+        """Reload the indicator reader from the just saved row (no app restart).
+
+        Called right after a successful ``save_settings()``: the previous port is
+        closed and the polling task is replaced, so the header indicator shows
+        the new Port COM/Baudrate immediately (``.cline/rules/03-flet-ui.md``).
+        """
+        try:
+            connection = await asyncio.to_thread(self.logic.read_connection)
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Port indikator tersimpan gagal dibaca: %s",
+                exc.__class__.__name__,
+            )
+            self.state.error_message = str(exc) or RESTART_FAILED_MESSAGE
+            return
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat membaca port indikator")
+            self.state.error_message = RESTART_FAILED_MESSAGE
+            return
+        try:
+            await self.app.apply_scale_config(connection)
+        except (WeighbridgeError, ValueError):
+            logger.warning("Pembaca indikator gagal dimuat ulang")
+            self.state.error_message = RESTART_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat memuat ulang indikator")
+            self.state.error_message = RESTART_FAILED_MESSAGE
+
+    def _read_connection_safely(self) -> ScaleConnection | None:
+        """Read the stored port, falling back to ``.env`` instead of raising."""
+        try:
+            return self.logic.read_connection()
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Konfigurasi port indikator gagal dibaca (%s); memakai .env",
+                exc.__class__.__name__,
+            )
+        except Exception:  # noqa: BLE001 - start up must never crash
+            logger.exception("Kesalahan tak terduga saat membaca port indikator")
+        return None
 
     # ------------------------------------------------------------------
     # File > Export Backup Data

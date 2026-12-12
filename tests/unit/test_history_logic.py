@@ -15,10 +15,17 @@ from typing import Any
 
 import pytest
 
-from models.transaction import FlowType, TicketStatus
+from models.transaction import (
+    FlowType,
+    PhotoRole,
+    PhotoSource,
+    PhotoStage,
+    TicketStatus,
+)
 from modules.history.history_logic import (
     build_date_bounds,
     build_export_file_name,
+    build_photo_paths,
     build_recap_summary,
     build_receipt,
     build_ticket_row,
@@ -26,6 +33,7 @@ from modules.history.history_logic import (
     normalise_plate_filter,
     parse_date_text,
     parse_optional_int,
+    photo_kind_of,
     recap_group_key,
     resolve_photo_source,
 )
@@ -33,6 +41,11 @@ from modules.history.history_state import (
     GROUP_MATERIAL,
     GROUP_PARTNER,
     GROUP_PERIOD,
+    PHOTO_KIND_DO,
+    PHOTO_KIND_LOAD_IN,
+    PHOTO_KIND_LOAD_OUT,
+    PHOTO_KIND_PLATE_IN,
+    PHOTO_KIND_PLATE_OUT,
     ChoiceOption,
     HistoryState,
     TicketFilter,
@@ -40,6 +53,16 @@ from modules.history.history_state import (
 )
 
 TICKET_NO = "WB-20261208-0001"
+
+
+def photo(
+    role: PhotoRole,
+    stage: PhotoStage,
+    path: str,
+    source: PhotoSource = PhotoSource.CAMERA,
+) -> SimpleNamespace:
+    """Stand-in for one ``TicketPhoto`` row of the ticket."""
+    return SimpleNamespace(role=role, stage=stage, source=source, path=path)
 
 
 def fake_ticket(**overrides: Any) -> SimpleNamespace:
@@ -66,9 +89,19 @@ def fake_ticket(**overrides: Any) -> SimpleNamespace:
         "is_manual_weight": False,
         "is_zero_net": False,
         "override_by": None,
-        "do_photo_path": "2026/12/WB-20261208-0001_sj.jpg",
-        "cctv_in_path": None,
-        "cctv_out_path": None,
+        "photos": [
+            photo(
+                PhotoRole.DO,
+                PhotoStage.IN,
+                "2026/12/WB-20261208-0001_DO_in.jpg",
+                PhotoSource.UPLOAD,
+            ),
+            photo(
+                PhotoRole.PLATE,
+                PhotoStage.IN,
+                "2026/12/WB-20261208-0001_PLATE_in.jpg",
+            ),
+        ],
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -289,7 +322,8 @@ def test_build_ticket_row_maps_every_column() -> None:
     assert ticket_row.weight_variance_kg == Decimal("-50.00")
     assert ticket_row.is_overridden is True
     assert ticket_row.has_do_photo is True
-    assert ticket_row.has_cctv_in is False
+    assert ticket_row.has_photo(PHOTO_KIND_PLATE_IN) is True
+    assert ticket_row.has_photo(PHOTO_KIND_PLATE_OUT) is False
 
 
 def test_build_ticket_row_handles_blank_optional_columns() -> None:
@@ -302,7 +336,7 @@ def test_build_ticket_row_handles_blank_optional_columns() -> None:
             flow_type=None,
             time_2=None,
             net_weight=None,
-            do_photo_path=None,
+            photos=None,
         )
     )
 
@@ -316,6 +350,73 @@ def test_build_ticket_row_handles_blank_optional_columns() -> None:
     assert ticket_row.has_do_photo is False
 
 
+def test_photo_kind_of_maps_every_role_and_stage() -> None:
+    assert photo_kind_of("DO", "IN") == PHOTO_KIND_DO
+    assert photo_kind_of("DO", "OUT") == PHOTO_KIND_DO
+    assert photo_kind_of("PLATE", "IN") == PHOTO_KIND_PLATE_IN
+    assert photo_kind_of("PLATE", "OUT") == PHOTO_KIND_PLATE_OUT
+    assert photo_kind_of("LOAD", "IN") == PHOTO_KIND_LOAD_IN
+    assert photo_kind_of("LOAD", "OUT") == PHOTO_KIND_LOAD_OUT
+    assert photo_kind_of("GAUGE", "IN") == ""
+
+
+def test_build_photo_paths_keeps_one_path_per_slot() -> None:
+    paths = build_photo_paths(
+        fake_ticket(
+            photos=[
+                photo(PhotoRole.PLATE, PhotoStage.IN, "po/PLATE_in.jpg"),
+                photo(PhotoRole.LOAD, PhotoStage.OUT, "po/LOAD_out.jpg"),
+                photo(
+                    PhotoRole.DO,
+                    PhotoStage.IN,
+                    "po/DO_camera.jpg",
+                ),
+            ]
+        )
+    )
+
+    assert paths == {
+        PHOTO_KIND_PLATE_IN: "po/PLATE_in.jpg",
+        PHOTO_KIND_LOAD_OUT: "po/LOAD_out.jpg",
+        PHOTO_KIND_DO: "po/DO_camera.jpg",
+    }
+
+
+def test_build_photo_paths_prefers_the_uploaded_surat_jalan() -> None:
+    paths = build_photo_paths(
+        fake_ticket(
+            photos=[
+                photo(PhotoRole.DO, PhotoStage.IN, "po/DO_camera.jpg"),
+                photo(
+                    PhotoRole.DO,
+                    PhotoStage.IN,
+                    "po/DO_upload.jpg",
+                    PhotoSource.UPLOAD,
+                ),
+            ]
+        )
+    )
+
+    assert paths[PHOTO_KIND_DO] == "po/DO_upload.jpg"
+
+
+def test_build_photo_paths_ignores_blank_and_unknown_rows() -> None:
+    paths = build_photo_paths(
+        fake_ticket(
+            photos=[
+                photo(PhotoRole.PLATE, PhotoStage.IN, "   "),
+                photo(PhotoRole.PLATE, PhotoStage.OUT, ""),
+                photo("GAUGE", "IN", "po/x.jpg"),
+            ]
+        )
+    )
+
+    assert paths == {}
+
+
+# ---------------------------------------------------------------------------
+# build_receipt
+# ---------------------------------------------------------------------------
 def test_build_receipt_formats_the_ticket_for_printing() -> None:
     receipt = build_receipt(
         fake_ticket(is_manual_weight=True, override_by=5),

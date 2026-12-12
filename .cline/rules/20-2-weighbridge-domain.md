@@ -1,11 +1,14 @@
+---
+disabled: true
+---
 # 20-2 — Weighbridge Domain & Anti-Fraud Rules
 
 ## Alur Transaksi Penimbangan (2 Tahap)
 
 1. **Timbang 1 (Masuk / `OPEN`):**
    - Kendaraan naik ke platform. Sistem menangkap berat stabil (`weight_1`), mencatat `time_1`, dan menerbitkan tiket unik (`WB-YYYYMMDD-XXXX`) berstatus `OPEN`.
-   - Operator dapat mengisi Nomor Surat Jalan (`do_number`), Berat Surat Jalan (`supplier_weight`), serta melampirkan **Foto Surat Jalan** (`ft.FilePicker`) yang disalin ke direktori gambar terpusat dan disimpan sebagai path relatif (`do_photo_path`).
-   - Jika plugin CCTV aktif, snapshot kamera Timbang 1 otomatis diambil dan disimpan path relatifnya ke `cctv_in_path`.
+   - Operator dapat mengisi Nomor Surat Jalan (`do_number`), Berat Surat Jalan (`supplier_weight`), serta melampirkan **Foto Surat Jalan** (`ft.FilePicker`) yang disalin ke direktori gambar terpusat dan dicatat sebagai baris `weighing_ticket_photos` (`role=DO`, `stage=IN`, `source=UPLOAD`).
+   - Jika plugin kamera aktif, snapshot dari kamera berperan `PLATE`, `LOAD`, dan `DO` (yang `trigger_stage`-nya mencakup `IN`) disimpan sebagai baris `weighing_ticket_photos` dengan `stage=IN`.
 2. **Timbang 2 (Keluar / `CLOSED`):**
    - Operator memilih tiket `OPEN` berdasarkan Nomor Polisi. Sistem menangkap berat kedua (`weight_2`) dan `time_2`.
    - Kalkulasi otomatis (menggunakan `Decimal`):
@@ -14,7 +17,7 @@
      - `net_weight` (Netto) = `gross_weight - tare_weight`
      - `flow_type` = `"IN"` (Penerimaan/Bongkar) jika `weight_1 > weight_2`, atau `"OUT"` (Pengiriman/Muat) jika `weight_2 > weight_1`.
      - Jika `supplier_weight` diisi: `weight_variance = net_weight - supplier_weight` (nilai negatif = susut/kurang timbang, positif = lebih).
-   - Jika plugin CCTV aktif, snapshot kamera Timbang 2 disimpan path relatifnya ke `cctv_out_path`.
+   - Jika plugin kamera aktif, snapshot dari kamera yang `trigger_stage`-nya mencakup `OUT` (`PLATE` dan `LOAD`) disimpan sebagai baris `weighing_ticket_photos` dengan `stage=OUT`.
 
 ## Validasi Toleransi 2 Lapis & Penanganan Selisih Kecil
 

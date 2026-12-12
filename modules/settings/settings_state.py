@@ -12,14 +12,19 @@ nor ``sqlalchemy`` (``.cline/rules/02-architecture-mvvc.md``). It stores:
 * the loading/saving flags plus the Indonesian ``error_message`` /
   ``success_message`` pair,
 * the three optional hardware plugin switches (CCTV, barrier gate, RFID/ANPR)
-  and their endpoint URLs (Task T4.1.1); the endpoints are typed as text like
-  every other field so the Logic layer owns the URL validation.
+  and the endpoint URLs of the barrier gate / RFID reader (Task T4.1.1); the
+  endpoints are typed as text like every other field so the Logic layer owns the
+  URL validation,
+* the role based camera editor (Task 5.5.2): the ``cameras`` rows projected onto
+  :class:`CameraRow` plus the edit form of the selected camera (``PLATE``,
+  ``LOAD``, or ``DO``). The camera sources replace the fixed
+  ``cctv_in_url``/``cctv_out_url`` pair of Task 4.1.1.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Final
 
@@ -27,34 +32,69 @@ from core.shell_state import PLACEHOLDER_WEIGHT, format_weight_kg
 
 __all__ = [
     "BAUDRATE_OPTIONS",
+    "CAMERA_CHOICE_FIELDS",
+    "CAMERA_FLAG_FIELDS",
+    "CAMERA_FORM_FIELDS",
+    "CAMERA_ROLE_DO",
+    "CAMERA_ROLE_LABELS",
+    "CAMERA_ROLE_LOAD",
+    "CAMERA_ROLE_PLATE",
+    "CAMERA_ROLES",
+    "CAMERA_TEXT_FIELDS",
+    "CAMERA_TRIGGER_BOTH",
+    "CAMERA_TRIGGER_IN",
+    "CAMERA_TRIGGER_LABELS",
+    "CAMERA_TRIGGER_OUT",
+    "CAMERA_TRIGGERS",
+    "CameraRow",
+    "DATA_BITS_OPTIONS",
+    "DEFAULT_CAMERA_TIMEOUT_TEXT",
     "EMPTY_VALUE_DISPLAY",
     "FIELD_BASE_IMAGE_URL",
     "FIELD_BAUDRATE",
-    "FIELD_CCTV_IN_URL",
-    "FIELD_CCTV_OUT_URL",
+    "FIELD_CAMERA_CODE",
+    "FIELD_CAMERA_ENABLED",
+    "FIELD_CAMERA_NAME",
+    "FIELD_CAMERA_PREVIEW",
+    "FIELD_CAMERA_ROLE",
+    "FIELD_CAMERA_SOURCE",
+    "FIELD_CAMERA_TIMEOUT",
+    "FIELD_CAMERA_TRIGGER",
     "FIELD_COM_PORT",
+    "FIELD_DATA_BITS",
+    "FIELD_FLOW_CONTROL",
     "FIELD_GATE_ENDPOINT_URL",
     "FIELD_LOADCELL_CAPACITY_KG",
     "FIELD_LOADCELL_COUNT",
     "FIELD_LOADCELL_ERROR_PERCENT",
     "FIELD_MIN_NET_WEIGHT_KG",
+    "FIELD_PARITY",
     "FIELD_RFID_ANPR_ENDPOINT",
+    "FIELD_STOP_BITS",
+    "FLOW_CONTROL_OPTIONS",
     "FORM_FIELDS",
+    "PARITY_OPTIONS",
     "PASSWORD_FIELDS",
     "PASSWORD_FIELD_CONFIRM",
     "PASSWORD_FIELD_CURRENT",
     "PASSWORD_FIELD_NEW",
     "PLUGIN_TOGGLES",
     "PLUGIN_URL_FIELDS",
+    "STOP_BITS_OPTIONS",
     "SettingsState",
     "TOGGLE_CCTV_ENABLED",
     "TOGGLE_GATE_ENABLED",
     "TOGGLE_RFID_ANPR_ENABLED",
+    "UNCONFIGURED_CAMERA_SOURCE",
 ]
 
 # --- Editable form fields ----------------------------------------------------
 FIELD_COM_PORT: Final = "com_port"
 FIELD_BAUDRATE: Final = "baudrate"
+FIELD_DATA_BITS: Final = "data_bits"
+FIELD_PARITY: Final = "parity"
+FIELD_STOP_BITS: Final = "stop_bits"
+FIELD_FLOW_CONTROL: Final = "flow_control"
 FIELD_BASE_IMAGE_URL: Final = "base_image_url"
 FIELD_LOADCELL_COUNT: Final = "loadcell_count"
 FIELD_LOADCELL_CAPACITY_KG: Final = "loadcell_capacity_kg"
@@ -62,17 +102,76 @@ FIELD_LOADCELL_ERROR_PERCENT: Final = "loadcell_error_percent"
 FIELD_MIN_NET_WEIGHT_KG: Final = "min_net_weight_kg"
 
 # --- Optional hardware plugin endpoints (Task T4.1.1) -----------------------
-FIELD_CCTV_IN_URL: Final = "cctv_in_url"
-FIELD_CCTV_OUT_URL: Final = "cctv_out_url"
 FIELD_GATE_ENDPOINT_URL: Final = "gate_endpoint_url"
 FIELD_RFID_ANPR_ENDPOINT: Final = "rfid_anpr_endpoint"
 
 PLUGIN_URL_FIELDS: Final[tuple[str, ...]] = (
-    FIELD_CCTV_IN_URL,
-    FIELD_CCTV_OUT_URL,
     FIELD_GATE_ENDPOINT_URL,
     FIELD_RFID_ANPR_ENDPOINT,
 )
+
+# --- Role based camera editor (Task 5.5.2) ----------------------------------
+# Names match the ``cameras`` columns one to one; the sources now live in the
+# ``cameras`` table instead of ``scale_configs.cctv_in_url``/``cctv_out_url``.
+FIELD_CAMERA_CODE: Final = "code"
+FIELD_CAMERA_NAME: Final = "name"
+FIELD_CAMERA_ROLE: Final = "role"
+FIELD_CAMERA_TRIGGER: Final = "trigger"
+FIELD_CAMERA_SOURCE: Final = "source"
+FIELD_CAMERA_TIMEOUT: Final = "timeout_s"
+FIELD_CAMERA_ENABLED: Final = "enabled"
+FIELD_CAMERA_PREVIEW: Final = "preview"
+
+CAMERA_TEXT_FIELDS: Final[tuple[str, ...]] = (
+    FIELD_CAMERA_CODE,
+    FIELD_CAMERA_NAME,
+    FIELD_CAMERA_SOURCE,
+    FIELD_CAMERA_TIMEOUT,
+)
+CAMERA_CHOICE_FIELDS: Final[tuple[str, ...]] = (
+    FIELD_CAMERA_ROLE,
+    FIELD_CAMERA_TRIGGER,
+)
+CAMERA_FORM_FIELDS: Final[tuple[str, ...]] = (
+    *CAMERA_TEXT_FIELDS,
+    *CAMERA_CHOICE_FIELDS,
+)
+CAMERA_FLAG_FIELDS: Final[tuple[str, ...]] = (
+    FIELD_CAMERA_ENABLED,
+    FIELD_CAMERA_PREVIEW,
+)
+
+CAMERA_ROLE_PLATE: Final = "PLATE"
+CAMERA_ROLE_LOAD: Final = "LOAD"
+CAMERA_ROLE_DO: Final = "DO"
+CAMERA_ROLES: Final[tuple[str, ...]] = (
+    CAMERA_ROLE_PLATE,
+    CAMERA_ROLE_LOAD,
+    CAMERA_ROLE_DO,
+)
+CAMERA_ROLE_LABELS: Final[dict[str, str]] = {
+    CAMERA_ROLE_PLATE: "Nomor Polisi",
+    CAMERA_ROLE_LOAD: "Muatan",
+    CAMERA_ROLE_DO: "Surat Jalan",
+}
+
+CAMERA_TRIGGER_IN: Final = "IN"
+CAMERA_TRIGGER_OUT: Final = "OUT"
+CAMERA_TRIGGER_BOTH: Final = "BOTH"
+CAMERA_TRIGGERS: Final[tuple[str, ...]] = (
+    CAMERA_TRIGGER_IN,
+    CAMERA_TRIGGER_OUT,
+    CAMERA_TRIGGER_BOTH,
+)
+CAMERA_TRIGGER_LABELS: Final[dict[str, str]] = {
+    CAMERA_TRIGGER_IN: "Timbang 1 (Masuk)",
+    CAMERA_TRIGGER_OUT: "Timbang 2 (Keluar)",
+    CAMERA_TRIGGER_BOTH: "Timbang 1 & 2",
+}
+
+DEFAULT_CAMERA_TIMEOUT_TEXT: Final = "5.00"
+UNCONFIGURED_CAMERA_SOURCE: Final = "Belum dikonfigurasi"
+
 
 # Names match the ``scale_configs`` boolean columns one to one.
 TOGGLE_CCTV_ENABLED: Final = "cctv_enabled"
@@ -88,6 +187,10 @@ PLUGIN_TOGGLES: Final[tuple[str, ...]] = (
 FORM_FIELDS: Final[tuple[str, ...]] = (
     FIELD_COM_PORT,
     FIELD_BAUDRATE,
+    FIELD_DATA_BITS,
+    FIELD_PARITY,
+    FIELD_STOP_BITS,
+    FIELD_FLOW_CONTROL,
     FIELD_BASE_IMAGE_URL,
     FIELD_LOADCELL_COUNT,
     FIELD_LOADCELL_CAPACITY_KG,
@@ -121,6 +224,72 @@ BAUDRATE_OPTIONS: Final[tuple[str, ...]] = (
     "115200",
 )
 
+# Format frame UART: data bits, parity, stop bits, dan flow control. Nilai ini
+# harus cocok dengan manual indikator; indikator lama sering memakai 7-E-1.
+DATA_BITS_OPTIONS: Final[tuple[str, ...]] = ("5", "6", "7", "8")
+
+PARITY_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("N", "None (N)"),
+    ("E", "Even (E)"),
+    ("O", "Odd (O)"),
+    ("M", "Mark (M)"),
+    ("S", "Space (S)"),
+)
+
+STOP_BITS_OPTIONS: Final[tuple[str, ...]] = ("1", "1.5", "2")
+
+FLOW_CONTROL_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    ("NONE", "None"),
+    ("XONXOFF", "XON/XOFF"),
+    ("RTSCTS", "RTS/CTS"),
+    ("DSRDTR", "DSR/DTR"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CameraRow:
+    """Detached projection of one ``cameras`` row for the Settings screen.
+
+    The View and the Coordinator never hold a live ORM instance
+    (``.cline/rules/02-architecture-mvvc.md``), so the Logic layer copies the
+    columns of interest into this frozen dataclass.
+    """
+
+    id: int
+    code: str
+    name: str
+    role: str
+    trigger: str
+    source: str = ""
+    timeout_s: str = DEFAULT_CAMERA_TIMEOUT_TEXT
+    is_enabled: bool = False
+    show_preview: bool = True
+
+    @property
+    def role_label(self) -> str:
+        """Indonesian label of the functional camera role."""
+        return CAMERA_ROLE_LABELS.get(self.role, self.role)
+
+    @property
+    def trigger_label(self) -> str:
+        """Indonesian label of the weighing stage that fires the camera."""
+        return CAMERA_TRIGGER_LABELS.get(self.trigger, self.trigger)
+
+    @property
+    def is_configured(self) -> bool:
+        """``True`` when the camera has an image source to grab from."""
+        return bool(self.source)
+
+    @property
+    def source_display(self) -> str:
+        """The source, or a placeholder when it is not configured yet."""
+        return self.source or UNCONFIGURED_CAMERA_SOURCE
+
+    @property
+    def summary(self) -> str:
+        """One line description shown in the camera list."""
+        return f"{self.role_label} \u00b7 {self.trigger_label}"
+
 
 @dataclass(slots=True)
 class SettingsState:
@@ -130,15 +299,32 @@ class SettingsState:
     scale_config_id: int | None = None
     com_port: str = ""
     baudrate: str = ""
+    data_bits: str = ""
+    parity: str = ""
+    stop_bits: str = ""
+    flow_control: str = ""
     base_image_url: str = ""
     loadcell_count: str = ""
     loadcell_capacity_kg: str = ""
     loadcell_error_percent: str = ""
     min_net_weight_kg: str = ""
-    cctv_in_url: str = ""
-    cctv_out_url: str = ""
     gate_endpoint_url: str = ""
     rfid_anpr_endpoint: str = ""
+
+    # --- role based camera editor (Task 5.5.2) ------------------------------
+    cameras: list[CameraRow] = field(default_factory=list)
+    selected_camera_id: int | None = None
+    camera_code: str = ""
+    camera_name: str = ""
+    camera_role: str = CAMERA_ROLE_PLATE
+    camera_trigger: str = CAMERA_TRIGGER_BOTH
+    camera_source: str = ""
+    camera_timeout_s: str = DEFAULT_CAMERA_TIMEOUT_TEXT
+    camera_enabled: bool = False
+    camera_preview: bool = True
+    is_camera_busy: bool = False
+    camera_test_message: str = ""
+    camera_test_ok: bool = False
 
     # --- optional hardware plugin switches (Task T4.1.1) ---------------------
     cctv_enabled: bool = False
@@ -211,6 +397,75 @@ class SettingsState:
         return all(self.password_value(name).strip() for name in PASSWORD_FIELDS)
 
     # ------------------------------------------------------------------
+    # Camera editor derived values (Task 5.5.2)
+    # ------------------------------------------------------------------
+    @property
+    def has_cameras(self) -> bool:
+        """``True`` when at least one camera row is stored."""
+        return bool(self.cameras)
+
+    @property
+    def camera_count(self) -> int:
+        """Number of stored cameras."""
+        return len(self.cameras)
+
+    @property
+    def active_camera_count(self) -> int:
+        """Number of cameras that are enabled and have a source."""
+        return sum(
+            1 for row in self.cameras if row.is_enabled and row.is_configured
+        )
+
+    @property
+    def selected_camera(self) -> CameraRow | None:
+        """The camera currently opened in the editor (``None`` = new camera)."""
+        return self.camera_by_id(self.selected_camera_id)
+
+    @property
+    def camera_title(self) -> str:
+        """Heading of the camera form (``Kamera Baru`` or ``Ubah <kode>``)."""
+        selected = self.selected_camera
+        if selected is None:
+            return "Kamera Baru"
+        return f"Ubah {selected.code}"
+
+    @property
+    def has_camera_source(self) -> bool:
+        """``True`` when the camera form holds an image source."""
+        return bool(self.camera_source.strip())
+
+    @property
+    def can_save_camera(self) -> bool:
+        """``True`` when the camera form may be submitted."""
+        if self.is_camera_busy:
+            return False
+        if not self.camera_code.strip() or not self.camera_name.strip():
+            return False
+        return (
+            self.camera_role in CAMERA_ROLES
+            and self.camera_trigger in CAMERA_TRIGGERS
+        )
+
+    @property
+    def can_delete_camera(self) -> bool:
+        """``True`` when an existing camera is selected for deletion."""
+        return not self.is_camera_busy and self.selected_camera_id is not None
+
+    @property
+    def can_test_camera(self) -> bool:
+        """``True`` when the connection test may be started."""
+        return not self.is_camera_busy and self.has_camera_source
+
+    def camera_by_id(self, camera_id: int | None) -> CameraRow | None:
+        """Return the stored camera with ``camera_id`` (``None`` when absent)."""
+        if camera_id is None:
+            return None
+        for row in self.cameras:
+            if row.id == camera_id:
+                return row
+        return None
+
+    # ------------------------------------------------------------------
     # Form commands
     # ------------------------------------------------------------------
     def set_input(self, name: str, value: str | None) -> None:
@@ -269,6 +524,94 @@ class SettingsState:
     def has_active_plugin(self) -> bool:
         """``True`` when at least one optional device is enabled."""
         return any(self.toggle_values().values())
+
+    # ------------------------------------------------------------------
+    # Camera editor commands (Task 5.5.2)
+    # ------------------------------------------------------------------
+    def load_cameras(self, rows: Iterable[CameraRow]) -> None:
+        """Replace the stored cameras with the freshly read ``cameras`` rows."""
+        self.cameras = list(rows)
+        if self.selected_camera_id is not None:
+            if self.selected_camera is None:
+                self.start_new_camera()
+
+    def select_camera(self, camera_id: int | None) -> None:
+        """Open one stored camera in the editor form."""
+        if camera_id is None:
+            self.start_new_camera()
+            return
+        row = self.camera_by_id(camera_id)
+        if row is None:
+            raise ValueError("Kamera tidak ditemukan. Muat ulang daftar kamera.")
+        self.selected_camera_id = row.id
+        self.camera_code = row.code
+        self.camera_name = row.name
+        self.camera_role = row.role
+        self.camera_trigger = row.trigger
+        self.camera_source = row.source
+        self.camera_timeout_s = row.timeout_s
+        self.camera_enabled = row.is_enabled
+        self.camera_preview = row.show_preview
+        self.clear_camera_messages()
+
+    def start_new_camera(self) -> None:
+        """Empty the camera form so a new camera can be registered."""
+        self.selected_camera_id = None
+        self.camera_code = ""
+        self.camera_name = ""
+        self.camera_role = self.next_free_camera_role()
+        self.camera_trigger = CAMERA_TRIGGER_BOTH
+        self.camera_source = ""
+        self.camera_timeout_s = DEFAULT_CAMERA_TIMEOUT_TEXT
+        self.camera_enabled = False
+        self.camera_preview = True
+        self.clear_camera_messages()
+
+    def next_free_camera_role(self) -> str:
+        """Return the first role that has no camera yet (``PLATE`` fallback)."""
+        used = {row.role for row in self.cameras}
+        for role in CAMERA_ROLES:
+            if role not in used:
+                return role
+        return CAMERA_ROLE_PLATE
+
+    def set_camera_input(self, name: str, value: str | None) -> None:
+        """Store one camera form input; ``name`` must be a known camera field."""
+        if name not in CAMERA_FORM_FIELDS:
+            raise ValueError(f"Kolom kamera tidak dikenal: {name}.")
+        setattr(self, f"camera_{name}", value or "")
+
+    def camera_value(self, name: str) -> str:
+        """Return the raw text of one camera form field."""
+        if name not in CAMERA_FORM_FIELDS:
+            raise ValueError(f"Kolom kamera tidak dikenal: {name}.")
+        return getattr(self, f"camera_{name}")
+
+    def camera_values(self) -> dict[str, str]:
+        """Every camera form field as a ``{name: raw text}`` mapping."""
+        return {name: self.camera_value(name) for name in CAMERA_FORM_FIELDS}
+
+    def set_camera_flag(self, name: str, enabled: bool) -> None:
+        """Store one camera switch (``enabled``/``preview``)."""
+        if name not in CAMERA_FLAG_FIELDS:
+            raise ValueError(f"Sakelar kamera tidak dikenal: {name}.")
+        setattr(self, f"camera_{name}", bool(enabled))
+
+    def camera_flag(self, name: str) -> bool:
+        """Return the stored value of one camera switch."""
+        if name not in CAMERA_FLAG_FIELDS:
+            raise ValueError(f"Sakelar kamera tidak dikenal: {name}.")
+        return bool(getattr(self, f"camera_{name}"))
+
+    def clear_camera_messages(self) -> None:
+        """Clear the connection test outcome of the camera editor."""
+        self.camera_test_message = ""
+        self.camera_test_ok = False
+
+    def set_camera_test(self, ok: bool, message: str) -> None:
+        """Publish the outcome of the ``Uji Koneksi`` camera check."""
+        self.camera_test_ok = bool(ok)
+        self.camera_test_message = message
 
     def set_thresholds(
         self,

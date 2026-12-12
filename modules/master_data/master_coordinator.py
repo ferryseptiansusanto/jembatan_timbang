@@ -344,9 +344,21 @@ class MasterDataCoordinator:
         self.app.page.update()
 
     def _run_background(self, handler: Callable[[], Awaitable[None]]) -> None:
-        """Schedule ``handler`` on the Flet task runner (or run it directly)."""
+        """Schedule the coroutine factory ``handler`` on the Flet task runner.
+
+        Flet 1.x ``page.run_task`` only accepts *coroutine functions* and raises
+        ``TypeError("handler must be a coroutine function")`` for a plain
+        callable such as ``lambda: self.perform_save(...)``. The handler is
+        therefore wrapped in a real coroutine before scheduling so both
+        ``async def`` methods and lambdas/partials work (``03-flet-ui.md``).
+        """
+
+        async def runner() -> None:
+            await handler()
+
+        runner.__name__ = getattr(handler, "__name__", "run_background")
         run_task = getattr(self.app.page, "run_task", None)
         if callable(run_task):
-            run_task(handler)
+            run_task(runner)
             return
-        asyncio.run(handler())  # pragma: no cover - host without task support
+        asyncio.run(runner())  # pragma: no cover - host without task support

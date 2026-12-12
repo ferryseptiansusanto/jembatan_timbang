@@ -20,24 +20,44 @@ import flet as ft
 from core import theme
 from modules.settings.settings_state import (
     BAUDRATE_OPTIONS,
+    CAMERA_ROLE_LABELS,
+    CAMERA_ROLES,
+    CAMERA_TRIGGER_LABELS,
+    CAMERA_TRIGGERS,
+    DATA_BITS_OPTIONS,
     FIELD_BASE_IMAGE_URL,
     FIELD_BAUDRATE,
-    FIELD_CCTV_IN_URL,
-    FIELD_CCTV_OUT_URL,
+    FIELD_CAMERA_CODE,
+    FIELD_CAMERA_ENABLED,
+    FIELD_CAMERA_NAME,
+    FIELD_CAMERA_PREVIEW,
+    FIELD_CAMERA_ROLE,
+    FIELD_CAMERA_SOURCE,
+    FIELD_CAMERA_TIMEOUT,
+    FIELD_CAMERA_TRIGGER,
     FIELD_COM_PORT,
+    FIELD_DATA_BITS,
+    FIELD_FLOW_CONTROL,
     FIELD_GATE_ENDPOINT_URL,
     FIELD_LOADCELL_CAPACITY_KG,
     FIELD_LOADCELL_COUNT,
     FIELD_LOADCELL_ERROR_PERCENT,
     FIELD_MIN_NET_WEIGHT_KG,
+    FIELD_PARITY,
     FIELD_RFID_ANPR_ENDPOINT,
+    FIELD_STOP_BITS,
+    FLOW_CONTROL_OPTIONS,
+    PARITY_OPTIONS,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
     PLUGIN_TOGGLES,
+    STOP_BITS_OPTIONS,
     TOGGLE_CCTV_ENABLED,
     TOGGLE_GATE_ENABLED,
     TOGGLE_RFID_ANPR_ENABLED,
+    UNCONFIGURED_CAMERA_SOURCE,
+    CameraRow,
     SettingsState,
 )
 
@@ -55,7 +75,13 @@ SAVE_LABEL: Final = "Simpan Pengaturan"
 SAVING_LABEL: Final = "Menyimpan..."
 RELOAD_LABEL: Final = "Muat Ulang"
 RESTART_NOTE: Final = (
-    "Perubahan Port COM dan Baudrate dipakai setelah aplikasi dijalankan ulang."
+    "Seluruh parameter serial langsung dipakai setelah pengaturan disimpan; "
+    "pembaca indikator dimuat ulang otomatis tanpa menutup aplikasi."
+)
+FRAME_NOTE: Final = (
+    "Data Bits, Parity, dan Stop Bits harus sama dengan manual indikator "
+    "(indikator lama sering memakai 7-E-1). Flow control hanya diperlukan bila "
+    "kabel handshake RTS/CTS atau XON/XOFF terpasang."
 )
 SUMMARY_TITLE: Final = "Ambang Batas Valid"
 SUMMARY_FORMULA: Final = (
@@ -67,7 +93,8 @@ SUMMARY_THRESHOLD_FORMULA: Final = (
 )
 INDICATOR_SECTION_TITLE: Final = "Indikator Timbangan (RS232)"
 INDICATOR_SECTION_SUBTITLE: Final = (
-    "Port serial dan baudrate indikator berat yang dibaca aplikasi."
+    "Port serial, baudrate, dan format frame (data bits, parity, stop bits) "
+    "indikator berat yang dibaca aplikasi."
 )
 CALIBRATION_SECTION_TITLE: Final = "Kalibrasi 2 Lapis Load Cell"
 CALIBRATION_SECTION_SUBTITLE: Final = (
@@ -91,7 +118,8 @@ PASSWORD_SAVING_LABEL: Final = "Menyimpan..."
 PLUGIN_SECTION_TITLE: Final = "Hardware Plugins (Opsional)"
 PLUGIN_SECTION_SUBTITLE: Final = (
     "Aktifkan perangkat tambahan yang terpasang di pos ini. Bila perangkat mati "
-    "atau jaringan terputus, transaksi penimbangan tetap tersimpan."
+    "atau jaringan terputus, transaksi penimbangan tetap tersimpan. Kamera "
+    "snapshot diatur terpisah pada kartu Kamera Per Peran di bawah."
 )
 PLUGIN_SWITCH_SPECS: Final[tuple[tuple[str, str, str], ...]] = (
     (
@@ -112,18 +140,6 @@ PLUGIN_SWITCH_SPECS: Final[tuple[tuple[str, str, str], ...]] = (
 )
 PLUGIN_URL_SPECS: Final[tuple[tuple[str, str, str, str], ...]] = (
     (
-        FIELD_CCTV_IN_URL,
-        "URL Snapshot Kamera Masuk",
-        "http://192.168.1.10/snapshot.jpg",
-        "CAMERA_OUTDOOR",
-    ),
-    (
-        FIELD_CCTV_OUT_URL,
-        "URL Snapshot Kamera Keluar",
-        "http://192.168.1.11/snapshot.jpg",
-        "VIDEOCAM",
-    ),
-    (
         FIELD_GATE_ENDPOINT_URL,
         "Endpoint Barrier Gate",
         "http://192.168.1.20/gate/open",
@@ -139,11 +155,47 @@ PLUGIN_URL_SPECS: Final[tuple[tuple[str, str, str, str], ...]] = (
 # A plugin endpoint stays read-only until its own switch is enabled: a typed URL
 # without the matching switch never reaches ``scale_configs`` (Task T4.1.1).
 PLUGIN_URL_TOGGLE: Final[dict[str, str]] = {
-    FIELD_CCTV_IN_URL: TOGGLE_CCTV_ENABLED,
-    FIELD_CCTV_OUT_URL: TOGGLE_CCTV_ENABLED,
     FIELD_GATE_ENDPOINT_URL: TOGGLE_GATE_ENABLED,
     FIELD_RFID_ANPR_ENDPOINT: TOGGLE_RFID_ANPR_ENABLED,
 }
+
+CAMERA_SECTION_TITLE: Final = "Kamera Per Peran (PLATE / LOAD / DO)"
+CAMERA_SECTION_SUBTITLE: Final = (
+    "Satu peran hanya boleh memiliki satu kamera. Layar penimbangan memakai "
+    "kamera Nomor Polisi, Muatan, dan Surat Jalan ini untuk mengambil snapshot "
+    "saat Timbang 1 dan/atau Timbang 2."
+)
+CAMERA_NOTE: Final = (
+    "Sumber gambar boleh berupa snapshot HTTP (boleh dengan user:password@), "
+    "kanal RTSP/RTMP DVR, atau webcam:0 untuk kamera laptop."
+)
+CAMERA_LIST_EMPTY: Final = (
+    "Belum ada kamera terdaftar. Klik Kamera Baru untuk menambah kamera."
+)
+CAMERA_NEW_LABEL: Final = "Kamera Baru"
+CAMERA_SAVE_LABEL: Final = "Simpan Kamera"
+CAMERA_SAVING_LABEL: Final = "Menyimpan..."
+CAMERA_DELETE_LABEL: Final = "Hapus Kamera"
+CAMERA_TEST_LABEL: Final = "Uji Koneksi"
+CAMERA_TESTING_LABEL: Final = "Menguji..."
+CAMERA_ENABLED_LABEL: Final = "Kamera diaktifkan"
+CAMERA_PREVIEW_LABEL: Final = "Tampilkan pratinjau di layar timbang"
+CAMERA_NO_SOURCE_LABEL: Final = "Isi sumber gambar untuk menguji koneksi."
+CAMERA_COLUMN_TITLES: Final[tuple[str, ...]] = (
+    "Kode",
+    "Nama",
+    "Peran",
+    "Pemicu",
+    "Sumber Gambar",
+    "Batas Waktu",
+    "Status",
+)
+CAMERA_TEXT_SPECS: Final[tuple[tuple[str, str, str, str], ...]] = (
+    (FIELD_CAMERA_CODE, "Kode Kamera", "CAM-PLAT", "TAG"),
+    (FIELD_CAMERA_NAME, "Nama Kamera", "Kamera Nomor Polisi", "BADGE"),
+    (FIELD_CAMERA_SOURCE, "Sumber Gambar", "webcam:0 | rtsp://...", "LINK"),
+    (FIELD_CAMERA_TIMEOUT, "Batas Waktu Potret (detik)", "5.00", "TIMER"),
+)
 
 NUMERIC_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -219,12 +271,135 @@ class SettingsView:
             width=200,
         )
 
+        self._data_bits = self._build_choice(
+            "Data Bits",
+            tuple((value, value) for value in DATA_BITS_OPTIONS),
+            FIELD_DATA_BITS,
+        )
+        self._parity = self._build_choice(
+            "Parity",
+            PARITY_OPTIONS,
+            FIELD_PARITY,
+            width=180,
+        )
+        self._stop_bits = self._build_choice(
+            "Stop Bits",
+            tuple((value, value) for value in STOP_BITS_OPTIONS),
+            FIELD_STOP_BITS,
+        )
+        self._flow_control = self._build_choice(
+            "Flow Control",
+            FLOW_CONTROL_OPTIONS,
+            FIELD_FLOW_CONTROL,
+            width=180,
+        )
+        # Frame selectors repaint from the state like the baudrate dropdown.
+        self._choices: dict[str, ft.Dropdown] = {
+            FIELD_DATA_BITS: self._data_bits,
+            FIELD_PARITY: self._parity,
+            FIELD_STOP_BITS: self._stop_bits,
+            FIELD_FLOW_CONTROL: self._flow_control,
+        }
+
         self._switches: dict[str, ft.Switch] = {}
         for name, _, _ in PLUGIN_SWITCH_SPECS:
             self._switches[name] = ft.Switch(
                 value=False,
                 on_change=lambda event, field=name: self._handle_toggle(field),
             )
+
+        # --- Camera per role editor (Task 5.5.2) --------------------------
+        self._camera_fields: dict[str, ft.TextField] = {}
+        for name, label, hint, icon_name in CAMERA_TEXT_SPECS:
+            self._camera_fields[name] = ft.TextField(
+                label=label,
+                hint_text=hint,
+                border=ft.OutlineInputBorder(),
+                prefix_icon=getattr(ft.Icons, icon_name),
+                keyboard_type=(
+                    ft.KeyboardType.NUMBER
+                    if name == FIELD_CAMERA_TIMEOUT
+                    else None
+                ),
+                on_change=lambda event, field=name: self._handle_camera_change(
+                    field
+                ),
+                expand=True,
+            )
+        self._camera_role = self._build_camera_choice(
+            "Peran Kamera", CAMERA_ROLE_LABELS, FIELD_CAMERA_ROLE
+        )
+        self._camera_trigger = self._build_camera_choice(
+            "Pemicu Potret", CAMERA_TRIGGER_LABELS, FIELD_CAMERA_TRIGGER
+        )
+        self._camera_choices: dict[str, ft.Dropdown] = {
+            FIELD_CAMERA_ROLE: self._camera_role,
+            FIELD_CAMERA_TRIGGER: self._camera_trigger,
+        }
+        self._camera_switches: dict[str, ft.Switch] = {}
+        for name, label in (
+            (FIELD_CAMERA_ENABLED, CAMERA_ENABLED_LABEL),
+            (FIELD_CAMERA_PREVIEW, CAMERA_PREVIEW_LABEL),
+        ):
+            self._camera_switches[name] = ft.Switch(
+                label=label,
+                value=False,
+                on_change=lambda event, field=name: self._handle_camera_flag(
+                    field
+                ),
+            )
+        self._camera_table = ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text(title, weight=ft.FontWeight.BOLD))
+                for title in CAMERA_COLUMN_TITLES
+            ],
+            rows=[],
+            heading_row_color=theme.HIGHLIGHT_BACKGROUND_COLOR,
+            column_spacing=theme.SPACING_LG,
+        )
+        self._camera_empty_text = ft.Text(
+            CAMERA_LIST_EMPTY,
+            size=theme.FONT_SIZE_CAPTION,
+            color=theme.MUTED_TEXT_COLOR,
+            visible=True,
+        )
+        self._camera_title = ft.Text(
+            "",
+            size=theme.FONT_SIZE_BODY,
+            weight=ft.FontWeight.BOLD,
+        )
+        self._camera_test_text = ft.Text(
+            "",
+            size=theme.FONT_SIZE_CAPTION,
+            color=theme.MUTED_TEXT_COLOR,
+            visible=False,
+        )
+        self._camera_new_button = ft.Button(
+            content=CAMERA_NEW_LABEL,
+            icon=ft.Icons.ADD,
+            on_click=self._handle_camera_new,
+        )
+        self._camera_save_button = ft.Button(
+            content=CAMERA_SAVE_LABEL,
+            icon=ft.Icons.SAVE,
+            on_click=self._handle_camera_save,
+        )
+        self._camera_delete_button = ft.Button(
+            content=CAMERA_DELETE_LABEL,
+            icon=ft.Icons.DELETE_OUTLINE,
+            on_click=self._handle_camera_delete,
+        )
+        self._camera_test_button = ft.Button(
+            content=CAMERA_TEST_LABEL,
+            icon=ft.Icons.WIFI_TETHERING,
+            on_click=self._handle_camera_test,
+        )
+        self._camera_progress = ft.ProgressRing(
+            width=16,
+            height=16,
+            stroke_width=2,
+            visible=False,
+        )
 
         self._save_button = ft.Button(
             content=SAVE_LABEL,
@@ -374,10 +549,97 @@ class SettingsView:
         """Every hardware plugin switch in display order."""
         return tuple(self._switches.values())
 
+    def camera_field(self, name: str) -> ft.TextField:
+        """Return one camera editor text field by state field name."""
+        return self._camera_fields[name]
+
+    def camera_dropdown(self, name: str) -> ft.Dropdown:
+        """Return the camera role or trigger dropdown."""
+        return self._camera_choices[name]
+
+    def camera_switch(self, name: str) -> ft.Switch:
+        """Return the ``enabled`` or ``preview`` switch of the editor."""
+        return self._camera_switches[name]
+
+    @property
+    def camera_table(self) -> ft.DataTable:
+        """The selectable list of stored cameras."""
+        return self._camera_table
+
+    @property
+    def camera_empty_text(self) -> ft.Text:
+        """Hint shown while no camera is registered."""
+        return self._camera_empty_text
+
+    @property
+    def camera_title(self) -> ft.Text:
+        """Header of the camera form (``Kamera Baru`` or the selected code)."""
+        return self._camera_title
+
+    @property
+    def camera_test_text(self) -> ft.Text:
+        """Result of the last ``Uji Koneksi`` attempt."""
+        return self._camera_test_text
+
+    @property
+    def camera_new_button(self) -> ft.Button:
+        """``Kamera Baru`` button."""
+        return self._camera_new_button
+
+    @property
+    def camera_save_button(self) -> ft.Button:
+        """``Simpan Kamera`` button."""
+        return self._camera_save_button
+
+    @property
+    def camera_delete_button(self) -> ft.Button:
+        """``Hapus Kamera`` button."""
+        return self._camera_delete_button
+
+    @property
+    def camera_test_button(self) -> ft.Button:
+        """``Uji Koneksi`` button."""
+        return self._camera_test_button
+
     @property
     def baudrate_dropdown(self) -> ft.Dropdown:
         """The baudrate selector."""
         return self._baudrate
+
+    @property
+    def frame_dropdowns(self) -> tuple[ft.Dropdown, ...]:
+        """Data bits, parity, stop bits, and flow control selectors."""
+        return tuple(self._choices.values())
+
+    def dropdown(self, name: str) -> ft.Dropdown:
+        """Return the baudrate or UART frame selector by field name."""
+        if name == FIELD_BAUDRATE:
+            return self._baudrate
+        return self._choices[name]
+
+    def frame_dropdown(self, name: str) -> ft.Dropdown:
+        """Return one UART frame selector by field name."""
+        return self._choices[name]
+
+    @property
+    def data_bits_dropdown(self) -> ft.Dropdown:
+        """The data bits selector."""
+        return self._data_bits
+
+    @property
+    def parity_dropdown(self) -> ft.Dropdown:
+        """The parity selector."""
+        return self._parity
+
+    @property
+    def stop_bits_dropdown(self) -> ft.Dropdown:
+        """The stop bits selector."""
+        return self._stop_bits
+
+    @property
+    def flow_control_dropdown(self) -> ft.Dropdown:
+        """The flow control selector."""
+        return self._flow_control
 
     # ------------------------------------------------------------------
     # Panel builder
@@ -407,6 +669,7 @@ class SettingsView:
                     self._build_summary_section(),
                     self._build_storage_section(),
                     self._build_plugin_section(),
+                    self._build_camera_section(),
                     self._build_actions(),
                 ],
                 spacing=theme.SPACING_MD,
@@ -416,6 +679,45 @@ class SettingsView:
         )
         self.refresh()
         return self._root
+
+    def _build_choice(
+        self,
+        label: str,
+        options: tuple[tuple[str, str], ...],
+        field: str,
+        *,
+        width: int = 160,
+    ) -> ft.Dropdown:
+        """Build one dropdown whose selection updates ``field`` in the state."""
+        return ft.Dropdown(
+            label=label,
+            options=[
+                ft.DropdownOption(key=value, text=text) for value, text in options
+            ],
+            border=ft.OutlineInputBorder(),
+            on_select=lambda event: self._handle_choice_change(field),
+            width=width,
+        )
+
+    def _build_camera_choice(
+        self,
+        label: str,
+        labels: dict[str, str],
+        field: str,
+        *,
+        width: int = 220,
+    ) -> ft.Dropdown:
+        """Build the camera ``role``/``trigger`` dropdown of the editor."""
+        return ft.Dropdown(
+            label=label,
+            options=[
+                ft.DropdownOption(key=value, text=text)
+                for value, text in labels.items()
+            ],
+            border=ft.OutlineInputBorder(),
+            on_select=lambda event: self._handle_camera_change(field),
+            width=width,
+        )
 
     def _build_card(
         self,
@@ -448,7 +750,7 @@ class SettingsView:
         )
 
     def _build_indicator_section(self) -> ft.Control:
-        """Indicator port + baudrate + restart hint."""
+        """Indicator port + UART frame selectors + restart hint."""
         return self._build_card(
             INDICATOR_SECTION_TITLE,
             INDICATOR_SECTION_SUBTITLE,
@@ -457,6 +759,21 @@ class SettingsView:
                     controls=[self._fields[FIELD_COM_PORT], self._baudrate],
                     spacing=theme.SPACING_MD,
                     vertical_alignment=ft.CrossAxisAlignment.START,
+                ),
+                ft.Row(
+                    controls=[
+                        self._data_bits,
+                        self._parity,
+                        self._stop_bits,
+                        self._flow_control,
+                    ],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                ),
+                ft.Text(
+                    FRAME_NOTE,
+                    size=theme.FONT_SIZE_CAPTION,
+                    color=theme.MUTED_TEXT_COLOR,
                 ),
                 ft.Text(
                     RESTART_NOTE,
@@ -619,6 +936,79 @@ class SettingsView:
             [*switch_rows, *url_fields],
         )
 
+    def _build_camera_section(self) -> ft.Control:
+        """Camera list plus the CRUD / ``Uji Koneksi`` editor (Task 5.5.2)."""
+        return self._build_card(
+            CAMERA_SECTION_TITLE,
+            CAMERA_SECTION_SUBTITLE,
+            [
+                self._camera_table,
+                self._camera_empty_text,
+                ft.Row(controls=[self._camera_new_button], spacing=theme.SPACING_SM),
+                ft.Divider(),
+                self._camera_title,
+                ft.Row(
+                    controls=[
+                        self._camera_fields[FIELD_CAMERA_CODE],
+                        self._camera_fields[FIELD_CAMERA_NAME],
+                    ],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                ),
+                ft.Row(
+                    controls=[
+                        self._camera_role,
+                        self._camera_trigger,
+                        self._camera_fields[FIELD_CAMERA_TIMEOUT],
+                    ],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                ),
+                self._camera_fields[FIELD_CAMERA_SOURCE],
+                ft.Row(
+                    controls=list(self._camera_switches.values()),
+                    spacing=theme.SPACING_LG,
+                ),
+                ft.Text(
+                    CAMERA_NOTE,
+                    size=theme.FONT_SIZE_CAPTION,
+                    color=theme.MUTED_TEXT_COLOR,
+                ),
+                self._camera_test_text,
+                ft.Row(
+                    controls=[
+                        self._camera_save_button,
+                        self._camera_test_button,
+                        self._camera_delete_button,
+                        self._camera_progress,
+                    ],
+                    spacing=theme.SPACING_SM,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ],
+        )
+
+    def _build_camera_row(self, camera: CameraRow) -> ft.DataRow:
+        """Build one selectable ``DataRow`` of the camera list."""
+        status = "Aktif" if camera.is_enabled else "Nonaktif"
+        if not camera.is_configured:
+            status = f"{status} (belum ada sumber)"
+        return ft.DataRow(
+            cells=[
+                ft.DataCell(ft.Text(camera.code)),
+                ft.DataCell(ft.Text(camera.name)),
+                ft.DataCell(ft.Text(camera.role_label)),
+                ft.DataCell(ft.Text(camera.trigger_label)),
+                ft.DataCell(ft.Text(camera.source_display)),
+                ft.DataCell(ft.Text(f"{camera.timeout_s} s")),
+                ft.DataCell(ft.Text(status)),
+            ],
+            selected=camera.id == self.state.selected_camera_id,
+            on_select_change=lambda event, camera_id=camera.id: (
+                self._handle_camera_select(camera_id)
+            ),
+        )
+
     def _build_actions(self) -> ft.Control:
         """Save / reload buttons plus the busy indicator."""
         return ft.Row(
@@ -642,6 +1032,9 @@ class SettingsView:
             field.disabled = state.is_busy
         self._baudrate.value = state.input_value(FIELD_BAUDRATE)
         self._baudrate.disabled = state.is_busy
+        for name, dropdown in self._choices.items():
+            dropdown.value = state.input_value(name)
+            dropdown.disabled = state.is_busy
         for name, switch in self._switches.items():
             switch.value = state.toggle_value(name)
             switch.disabled = state.is_busy
@@ -650,6 +1043,7 @@ class SettingsView:
             if field is None:  # pragma: no cover - defensive, specs are static
                 continue
             field.disabled = state.is_busy or not state.toggle_value(toggle)
+        self._refresh_camera_editor()
         self._save_button.disabled = not state.can_save
         self._reload_button.disabled = state.is_busy
         self._save_button.content = SAVING_LABEL if state.is_saving else SAVE_LABEL
@@ -668,6 +1062,45 @@ class SettingsView:
             f"Backup terakhir: {state.last_backup_name}"
             if state.last_backup_name
             else ""
+        )
+
+    def _refresh_camera_editor(self) -> None:
+        """Repaint the camera list, form, and ``Uji Koneksi`` feedback."""
+        state = self.state
+        self._camera_table.rows = [
+            self._build_camera_row(camera) for camera in state.cameras
+        ]
+        self._camera_empty_text.visible = not state.has_cameras
+        self._camera_title.value = state.camera_title
+        self._camera_title.color = (
+            theme.BRAND_SEED_COLOR
+            if state.selected_camera is not None
+            else theme.MUTED_TEXT_COLOR
+        )
+        for name, field in self._camera_fields.items():
+            field.value = state.camera_value(name)
+            field.disabled = state.is_camera_busy
+        for name, dropdown in self._camera_choices.items():
+            dropdown.value = state.camera_value(name)
+            dropdown.disabled = state.is_camera_busy
+        for name, switch in self._camera_switches.items():
+            switch.value = state.camera_flag(name)
+            switch.disabled = state.is_camera_busy
+        self._camera_new_button.disabled = state.is_camera_busy
+        self._camera_save_button.disabled = not state.can_save_camera
+        self._camera_save_button.content = (
+            CAMERA_SAVING_LABEL if state.is_camera_busy else CAMERA_SAVE_LABEL
+        )
+        self._camera_delete_button.disabled = not state.can_delete_camera
+        self._camera_test_button.disabled = not state.can_test_camera
+        self._camera_test_button.content = (
+            CAMERA_TESTING_LABEL if state.is_camera_busy else CAMERA_TEST_LABEL
+        )
+        self._camera_progress.visible = state.is_camera_busy
+        self._camera_test_text.value = state.camera_test_message
+        self._camera_test_text.visible = bool(state.camera_test_message)
+        self._camera_test_text.color = (
+            theme.SUCCESS_COLOR if state.camera_test_ok else theme.DANGER_COLOR
         )
 
     # ------------------------------------------------------------------
@@ -738,6 +1171,10 @@ class SettingsView:
         """Delegate a baudrate selection to the coordinator."""
         self.coordinator.update_input(FIELD_BAUDRATE, self._baudrate.value)
 
+    def _handle_choice_change(self, field: str) -> None:
+        """Delegate a data bits/parity/stop bits/flow control selection."""
+        self.coordinator.update_input(field, self._choices[field].value)
+
     def _handle_save(self, event: object | None = None) -> None:
         """Delegate the ``Simpan Pengaturan`` click to the coordinator."""
         self.coordinator.save_settings()
@@ -749,6 +1186,39 @@ class SettingsView:
     def _handle_toggle(self, name: str) -> None:
         """Delegate a hardware plugin switch to the coordinator."""
         self.coordinator.update_toggle(name, self._switches[name].value)
+
+    def _handle_camera_change(self, name: str) -> None:
+        """Delegate one camera form edit to the coordinator."""
+        if name in self._camera_choices:
+            self.coordinator.update_camera_input(
+                name, self._camera_choices[name].value
+            )
+            return
+        self.coordinator.update_camera_input(name, self._camera_fields[name].value)
+
+    def _handle_camera_flag(self, name: str) -> None:
+        """Delegate the ``enabled``/``preview`` switch of the editor."""
+        self.coordinator.update_camera_flag(name, self._camera_switches[name].value)
+
+    def _handle_camera_select(self, camera_id: int) -> None:
+        """Delegate a camera list selection to the coordinator."""
+        self.coordinator.select_camera(camera_id)
+
+    def _handle_camera_new(self, event: object | None = None) -> None:
+        """Delegate the ``Kamera Baru`` click to the coordinator."""
+        self.coordinator.new_camera()
+
+    def _handle_camera_save(self, event: object | None = None) -> None:
+        """Delegate the ``Simpan Kamera`` click to the coordinator."""
+        self.coordinator.save_camera()
+
+    def _handle_camera_delete(self, event: object | None = None) -> None:
+        """Delegate the ``Hapus Kamera`` click to the coordinator."""
+        self.coordinator.delete_camera()
+
+    def _handle_camera_test(self, event: object | None = None) -> None:
+        """Delegate the ``Uji Koneksi`` click to the coordinator."""
+        self.coordinator.test_camera_connection()
 
     def _handle_password_change(self, name: str) -> None:
         """Delegate a password dialog edit to the coordinator."""

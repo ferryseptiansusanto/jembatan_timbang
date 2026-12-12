@@ -15,8 +15,18 @@ import pytest
 from modules.settings import settings_state
 from modules.settings.settings_state import (
     BAUDRATE_OPTIONS,
+    CAMERA_ROLE_DO,
+    CAMERA_ROLE_LOAD,
+    CAMERA_ROLE_PLATE,
+    CAMERA_TRIGGER_BOTH,
+    CAMERA_TRIGGER_IN,
     EMPTY_VALUE_DISPLAY,
     FIELD_BAUDRATE,
+    FIELD_CAMERA_CODE,
+    FIELD_CAMERA_ENABLED,
+    FIELD_CAMERA_NAME,
+    FIELD_CAMERA_PREVIEW,
+    FIELD_CAMERA_SOURCE,
     FIELD_COM_PORT,
     FIELD_LOADCELL_CAPACITY_KG,
     FIELD_LOADCELL_COUNT,
@@ -25,6 +35,8 @@ from modules.settings.settings_state import (
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
     PASSWORD_FIELDS,
+    UNCONFIGURED_CAMERA_SOURCE,
+    CameraRow,
     SettingsState,
 )
 
@@ -202,4 +214,217 @@ def test_closing_the_dialog_wipes_every_secret(settings_state: SettingsState) ->
     assert settings_state.is_password_dialog_open is False
     assert settings_state.has_password_secret is False
     assert settings_state.password_success_message == ""
+
+
+# ---------------------------------------------------------------------------
+# Role based camera editor (Task 5.5.2)
+# ---------------------------------------------------------------------------
+def _camera_row(
+    camera_id: int = 1,
+    *,
+    code: str = "CAM-PLAT",
+    role: str = CAMERA_ROLE_PLATE,
+    trigger: str = CAMERA_TRIGGER_BOTH,
+    source: str = "webcam:0",
+    is_enabled: bool = True,
+) -> CameraRow:
+    """Build one detached camera projection for the state cases."""
+    return CameraRow(
+        id=camera_id,
+        code=code,
+        name=f"Kamera {code}",
+        role=role,
+        trigger=trigger,
+        source=source,
+        is_enabled=is_enabled,
+    )
+
+
+def test_camera_row_projects_the_indonesian_labels() -> None:
+    row = _camera_row(source="")
+
+    assert row.role_label == "Nomor Polisi"
+    assert row.trigger_label == "Timbang 1 & 2"
+    assert row.is_configured is False
+    assert row.source_display == UNCONFIGURED_CAMERA_SOURCE
+    assert row.summary == "Nomor Polisi \u00b7 Timbang 1 & 2"
+
+
+def test_new_camera_form_starts_with_the_first_free_role(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_cameras([_camera_row(1, role=CAMERA_ROLE_PLATE)])
+
+    assert settings_state.next_free_camera_role() == CAMERA_ROLE_LOAD
+
+    settings_state.load_cameras(
+        [
+            _camera_row(1, role=CAMERA_ROLE_PLATE),
+            _camera_row(2, code="CAM-MUAT", role=CAMERA_ROLE_LOAD),
+        ]
+    )
+
+    assert settings_state.next_free_camera_role() == CAMERA_ROLE_DO
+
+
+def test_next_free_role_falls_back_to_plate_when_all_are_used(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_cameras(
+        [
+            _camera_row(1, role=CAMERA_ROLE_PLATE),
+            _camera_row(2, code="CAM-MUAT", role=CAMERA_ROLE_LOAD),
+            _camera_row(3, code="CAM-SJ", role=CAMERA_ROLE_DO),
+        ]
+    )
+
+    assert settings_state.next_free_camera_role() == CAMERA_ROLE_PLATE
+
+
+def test_load_cameras_keeps_the_selected_camera(
+    settings_state: SettingsState,
+) -> None:
+    rows = [_camera_row(), _camera_row(2, code="CAM-MUAT")]
+    settings_state.load_cameras(rows)
+    settings_state.select_camera(2)
+
+    settings_state.load_cameras(rows)
+
+    assert settings_state.camera_count == 2
+    assert settings_state.selected_camera is not None
+    assert settings_state.selected_camera.code == "CAM-MUAT"
+
+
+def test_load_cameras_resets_a_vanished_selection(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_cameras([_camera_row(), _camera_row(2, code="CAM-MUAT")])
+    settings_state.select_camera(2)
+
+    settings_state.load_cameras([_camera_row()])
+
+    assert settings_state.selected_camera_id is None
+    assert settings_state.camera_title == "Kamera Baru"
+
+
+def test_select_camera_copies_the_row_into_the_form(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_cameras(
+        [
+            _camera_row(
+                trigger=CAMERA_TRIGGER_IN,
+                source="rtsp://cam/stream",
+                is_enabled=False,
+            )
+        ]
+    )
+
+    settings_state.select_camera(1)
+
+    assert settings_state.camera_title == "Ubah CAM-PLAT"
+    assert settings_state.camera_code == "CAM-PLAT"
+    assert settings_state.camera_role == CAMERA_ROLE_PLATE
+    assert settings_state.camera_trigger == CAMERA_TRIGGER_IN
+    assert settings_state.camera_source == "rtsp://cam/stream"
+    assert settings_state.camera_enabled is False
+    assert settings_state.can_delete_camera is True
+
+
+def test_start_new_camera_clears_the_form(settings_state: SettingsState) -> None:
+    settings_state.load_cameras([_camera_row()])
+    settings_state.select_camera(1)
+    settings_state.set_camera_test(True, "Kamera siap dipakai.")
+
+    settings_state.start_new_camera()
+
+    assert settings_state.selected_camera_id is None
+    assert settings_state.camera_code == ""
+    assert settings_state.camera_source == ""
+    assert settings_state.camera_role == CAMERA_ROLE_LOAD
+    assert settings_state.camera_trigger == CAMERA_TRIGGER_BOTH
+    assert settings_state.camera_test_message == ""
+    assert settings_state.camera_test_ok is False
+
+
+def test_camera_form_helpers_reject_unknown_fields(
+    settings_state: SettingsState,
+) -> None:
+    with pytest.raises(ValueError):
+        settings_state.set_camera_input("resolution", "1920x1080")
+
+    with pytest.raises(ValueError):
+        settings_state.camera_value("resolution")
+
+    with pytest.raises(ValueError):
+        settings_state.set_camera_flag("autofocus", True)
+
+    with pytest.raises(ValueError):
+        settings_state.camera_flag("autofocus")
+
+
+def test_camera_form_round_trips_text_and_flags(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.set_camera_input(FIELD_CAMERA_CODE, "CAM-SJ")
+    settings_state.set_camera_input(FIELD_CAMERA_SOURCE, None)
+    settings_state.set_camera_flag(FIELD_CAMERA_ENABLED, True)
+    settings_state.set_camera_flag(FIELD_CAMERA_PREVIEW, False)
+
+    assert settings_state.camera_value(FIELD_CAMERA_CODE) == "CAM-SJ"
+    assert settings_state.camera_value(FIELD_CAMERA_SOURCE) == ""
+    assert settings_state.camera_flag(FIELD_CAMERA_ENABLED) is True
+    assert settings_state.camera_flag(FIELD_CAMERA_PREVIEW) is False
+    assert settings_state.camera_values()[FIELD_CAMERA_CODE] == "CAM-SJ"
+
+
+def test_camera_submit_guards_follow_the_form(settings_state: SettingsState) -> None:
+    assert settings_state.can_save_camera is False
+
+    settings_state.set_camera_input(FIELD_CAMERA_CODE, "CAM-PLAT")
+    settings_state.set_camera_input(FIELD_CAMERA_NAME, "Kamera Nomor Polisi")
+
+    assert settings_state.can_save_camera is True
+    assert settings_state.can_test_camera is False
+
+    settings_state.set_camera_input(FIELD_CAMERA_SOURCE, "webcam:0")
+    settings_state.camera_role = "PLAT"
+
+    assert settings_state.can_save_camera is False
+
+    settings_state.camera_role = CAMERA_ROLE_PLATE
+
+    assert settings_state.can_save_camera is True
+    assert settings_state.can_test_camera is True
+
+
+def test_camera_busy_flag_disables_the_editor(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_cameras([_camera_row()])
+    settings_state.select_camera(1)
+    settings_state.set_camera_input(FIELD_CAMERA_NAME, "Kamera Nomor Polisi")
+    settings_state.set_camera_input(FIELD_CAMERA_SOURCE, "webcam:0")
+
+    settings_state.is_camera_busy = True
+
+    assert settings_state.can_save_camera is False
+    assert settings_state.can_delete_camera is False
+    assert settings_state.can_test_camera is False
+
+
+def test_active_camera_count_counts_only_ready_cameras(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_cameras(
+        [
+            _camera_row(1, is_enabled=True),
+            _camera_row(2, code="CAM-MUAT", source="", is_enabled=True),
+            _camera_row(3, code="CAM-SJ", source="webcam:1", is_enabled=False),
+        ]
+    )
+
+    assert settings_state.has_cameras is True
+    assert settings_state.camera_count == 3
+    assert settings_state.active_camera_count == 1
 

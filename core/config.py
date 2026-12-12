@@ -45,8 +45,14 @@ class Settings(BaseSettings):
     # Nilai ini hanya menjadi konfigurasi awal; modul Settings (Task 1.2.1)
     # menimpanya dari tabel ``scale_configs``. Bila ``scale_com_port`` kosong
     # atau ``scale_simulator`` aktif, pembaca timbangan memakai mode Simulator.
+    # ``scale_data_bits``/``scale_parity``/``scale_stop_bits``/``scale_flow_control``
+    # memungkinkan indikator lama yang memakai 7-E-1 tetap terbaca.
     scale_com_port: str = ""
     scale_baudrate: int = 9600
+    scale_data_bits: int = 8
+    scale_parity: str = "N"
+    scale_stop_bits: str = "1"
+    scale_flow_control: str = "NONE"
     scale_simulator: bool = False
 
 

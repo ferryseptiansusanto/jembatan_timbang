@@ -15,10 +15,15 @@ delegates every user event to
   tolerance decision (Zero-Net versus Supervisor PIN) and the ``VOID``
   cancellation - both rendered from ``state.close_request`` /
   ``state.void_request`` and wired to the coordinator.
+* Task 5.4.2 adds the optional CCTV preview card: every camera role
+  (``PLATE``/``LOAD``/``DO``) paints its newest JPEG frame returned by the
+  coordinator as a ``data:`` URI, because Flet 1.x has no RTSP/RTMP/MJPEG
+  widget (multi camera support from Task J.2).
 """
 
 from __future__ import annotations
 
+import base64
 from typing import TYPE_CHECKING, Final
 
 import flet as ft
@@ -26,6 +31,14 @@ import flet as ft
 from core import theme
 from core.shell_state import scale_status_label
 from modules.weighing.weighing_state import (
+    CAMERA_AUTO_LABEL,
+    CAMERA_PREVIEW_LABEL,
+    CAMERA_ROLE_EMPTY_TEXT,
+    CAMERA_ROLE_LABELS,
+    CAMERA_ROLE_ORDER,
+    CAMERA_ROLE_UNAVAILABLE_TEXT,
+    CAMERA_SECTION_SUBTITLE,
+    CAMERA_SECTION_TITLE,
     CHOICE_NONE_LABEL,
     EMPTY_VALUE_DISPLAY,
     FIELD_DO_NUMBER,
@@ -74,6 +87,15 @@ SAVE_TOOLTIP_STAGE_OUT: Final = "Pilih tiket OPEN lalu pastikan berat stabil."
 INDICATOR_SECTION_TITLE: Final = "Indikator Timbangan"
 INDICATOR_STATUS_LABEL: Final = "Status"
 INDICATOR_STABILITY_LABEL: Final = "Stabilitas"
+CAMERA_TILE_WIDTH: Final = 152
+CAMERA_TILE_IMAGE_HEIGHT: Final = 96
+CAMERA_AUTO_TOOLTIP: Final = (
+    "Nyalakan untuk memperbarui pratinjau otomatis tiap satu detik."
+)
+CAMERA_TOOLTIP: Final = (
+    "Ambil satu gambar dari setiap kamera tahap aktif. Pratinjau memakai sesi "
+    "kamera yang sama dengan snapshot tiket."
+)
 PREVIEW_SECTION_TITLE: Final = "Pratinjau Perhitungan Timbang 2"
 PREVIEW_GROSS_LABEL: Final = "Bruto (berat terbesar)"
 PREVIEW_TARE_LABEL: Final = "Tara (berat terkecil)"
@@ -218,6 +240,37 @@ class WeighingView:
             visible=False,
         )
         self._form_column = ft.Column(controls=[], spacing=theme.SPACING_SM)
+
+        # --- On screen CCTV preview (Task 5.4.2 + Task J.2) ---
+        # One tile per camera role (PLATE/LOAD/DO): Flet 1.x cannot play
+        # RTSP/RTMP, so every role paints its newest JPEG frame as a data URI.
+        self._camera_images: dict[str, ft.Image] = {}
+        self._camera_placeholders: dict[str, ft.Text] = {}
+        self._camera_summary_texts: dict[str, ft.Text] = {}
+        self._camera_tiles: dict[str, ft.Container] = {}
+        for role in CAMERA_ROLE_ORDER:
+            self._build_camera_tile(role)
+        self._camera_button = ft.Button(
+            content=CAMERA_PREVIEW_LABEL,
+            icon=ft.Icons.PHOTO_CAMERA,
+            tooltip=CAMERA_TOOLTIP,
+            on_click=self._handle_camera_refresh,
+        )
+        self._camera_auto_switch = ft.Switch(
+            label=CAMERA_AUTO_LABEL,
+            value=False,
+            tooltip=CAMERA_AUTO_TOOLTIP,
+            on_change=self._handle_camera_auto,
+        )
+        self._camera_row = ft.Row(
+            controls=[self._camera_tiles[role] for role in CAMERA_ROLE_ORDER],
+            spacing=theme.SPACING_SM,
+            run_spacing=theme.SPACING_SM,
+            wrap=True,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+        self._camera_card: ft.Control | None = None
+        self._camera_src_cache: dict[str, tuple[bytes, str]] = {}
 
         self._weight_text = ft.Text(
             "",
@@ -493,6 +546,46 @@ class WeighingView:
         return self._photo_path_text
 
     @property
+    def camera_card(self) -> ft.Control | None:
+        """The CCTV preview card built by the last :meth:`build_panel` call."""
+        return self._camera_card
+
+    @property
+    def camera_tiles(self) -> dict[str, ft.Container]:
+        """Preview tile per camera role (``PLATE``/``LOAD``/``DO``)."""
+        return self._camera_tiles
+
+    @property
+    def camera_images(self) -> dict[str, ft.Image]:
+        """The picture painting the newest preview frame of each role."""
+        return self._camera_images
+
+    @property
+    def camera_placeholders(self) -> dict[str, ft.Text]:
+        """Caption shown per role until its first preview frame arrives."""
+        return self._camera_placeholders
+
+    @property
+    def camera_summary_texts(self) -> dict[str, ft.Text]:
+        """One line status of each role (clock, soft error, or placeholder)."""
+        return self._camera_summary_texts
+
+    @property
+    def camera_row(self) -> ft.Row:
+        """The wrapping row holding every camera role tile."""
+        return self._camera_row
+
+    @property
+    def camera_button(self) -> ft.Button:
+        """The ``Ambil Gambar`` button of the preview card."""
+        return self._camera_button
+
+    @property
+    def camera_auto_switch(self) -> ft.Switch:
+        """The ``Auto (1 detik)`` switch of the preview card."""
+        return self._camera_auto_switch
+
+    @property
     def weight_text(self) -> ft.Text:
         """The large live indicator weight."""
         return self._weight_text
@@ -695,6 +788,12 @@ class WeighingView:
     def _handle_photo_click(self, event: ft.Event[ft.Button]) -> None:
         self.coordinator.pick_photo()
 
+    def _handle_camera_refresh(self, event: ft.Event[ft.Button]) -> None:
+        self.coordinator.refresh_camera_preview()
+
+    def _handle_camera_auto(self, event: object | None = None) -> None:
+        self.coordinator.set_camera_auto(bool(self._camera_auto_switch.value))
+
     def _handle_save(self, event: ft.Event[ft.Button]) -> None:
         self.coordinator.save()
 
@@ -780,6 +879,7 @@ class WeighingView:
                             ft.Column(
                                 controls=[
                                     self._build_indicator_card(),
+                                    self._build_camera_card(),
                                     self._build_preview_card(),
                                     self._build_queue_card(),
                                 ],
@@ -809,6 +909,7 @@ class WeighingView:
         self._refresh_stage(state)
         self._refresh_form(state)
         self._refresh_photo(state)
+        self._refresh_camera(state)
         self._refresh_indicator(state)
         self._refresh_preview(state)
         self._refresh_queue(state)
@@ -914,6 +1015,67 @@ class WeighingView:
         self._photo_path_text.value = PHOTO_PATH_LABEL.format(path=state.photo_path)
         self._photo_path_text.visible = state.has_photo
         self._photo_button.disabled = state.is_busy or state.is_stage_out
+
+    def _refresh_camera(self, state: WeighingState) -> None:
+        """Bind the preview state of every camera role to its tile."""
+        if self._camera_card is not None:
+            self._camera_card.visible = state.camera_available
+        for role in CAMERA_ROLE_ORDER:
+            visible = state.camera_available and state.is_camera_role_visible(role)
+            self._camera_tiles[role].visible = visible
+            payload = state.camera_frame_for(role)
+            image = self._camera_images[role]
+            source = self._camera_source(role, payload)
+            if image.src != source:
+                image.src = source
+            image.visible = bool(payload)
+            self._camera_placeholders[role].visible = not payload
+            self._camera_placeholders[role].value = (
+                CAMERA_ROLE_EMPTY_TEXT
+                if visible
+                else CAMERA_ROLE_UNAVAILABLE_TEXT
+            )
+            status = state.camera_summary_for(role)
+            summary_text = self._camera_summary_texts[role]
+            summary_text.value = status
+            summary_text.color = (
+                theme.WARNING_COLOR
+                if state.camera_error_for(role)
+                else theme.MUTED_TEXT_COLOR
+            )
+            summary_text.visible = bool(status)
+        self._camera_auto_switch.value = state.camera_auto
+        self._camera_auto_switch.disabled = not state.camera_available
+        self._camera_button.disabled = (
+            state.is_busy
+            or state.camera_busy
+            or not state.camera_available
+            or not state.camera_roles
+        )
+
+    def _camera_source(self, role: str, payload: bytes) -> str:
+        """Return the ``data:`` URI of ``payload``, encoded once per frame."""
+        if not payload:
+            self._camera_src_cache.pop(role, None)
+            return ""
+        cached_frame, cached_source = self._camera_src_cache.get(role, (b"", ""))
+        if cached_frame == payload:
+            return cached_source
+        encoded = base64.b64encode(payload).decode("ascii")
+        source = f"data:{self._guess_image_mime(payload)};base64,{encoded}"
+        self._camera_src_cache[role] = (payload, source)
+        return source
+
+    @staticmethod
+    def _guess_image_mime(payload: bytes) -> str:
+        """Guess the mime type of a camera frame from its magic bytes."""
+        if payload.startswith(b"\x89PNG"):
+            return "image/png"
+        if payload.startswith(b"BM"):
+            return "image/bmp"
+        if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+            return "image/webp"
+        return "image/jpeg"
 
     def _refresh_indicator(self, state: WeighingState) -> None:
         self._weight_text.value = state.weight_display
@@ -1122,6 +1284,80 @@ class WeighingView:
                 self._last_ticket_text,
             ],
         )
+
+    def _build_camera_tile(self, role: str) -> None:
+        """Create the preview widgets of one camera role."""
+        image = ft.Image(
+            src=b"",
+            # ``gapless_playback`` is the Flutter side frame buffer: the last
+            # decoded frame stays painted while the next data URI decodes, so
+            # the one second preview loop never flashes an empty tile.
+            gapless_playback=True,
+            fit=ft.BoxFit.CONTAIN,
+            height=CAMERA_TILE_IMAGE_HEIGHT,
+            border_radius=theme.RADIUS_SM,
+            visible=False,
+        )
+        placeholder = ft.Text(
+            CAMERA_ROLE_EMPTY_TEXT,
+            size=theme.FONT_SIZE_CAPTION,
+            color=theme.MUTED_TEXT_COLOR,
+            text_align=ft.TextAlign.CENTER,
+        )
+        status = ft.Text(
+            "",
+            size=theme.FONT_SIZE_CAPTION,
+            color=theme.MUTED_TEXT_COLOR,
+            visible=False,
+        )
+        self._camera_images[role] = image
+        self._camera_placeholders[role] = placeholder
+        self._camera_summary_texts[role] = status
+        self._camera_tiles[role] = ft.Container(
+            width=CAMERA_TILE_WIDTH,
+            padding=ft.Padding.all(theme.SPACING_SM),
+            bgcolor=theme.MUTED_BACKGROUND_COLOR,
+            border_radius=theme.RADIUS_SM,
+            visible=False,
+            content=ft.Column(
+                controls=[
+                    ft.Text(
+                        CAMERA_ROLE_LABELS.get(role, role),
+                        size=theme.FONT_SIZE_CAPTION,
+                        weight=ft.FontWeight.W_600,
+                    ),
+                    ft.Container(
+                        height=CAMERA_TILE_IMAGE_HEIGHT,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Column(
+                            controls=[image, placeholder],
+                            spacing=theme.SPACING_XS,
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    ),
+                    status,
+                ],
+                spacing=theme.SPACING_XS,
+            ),
+        )
+
+    def _build_camera_card(self) -> ft.Control:
+        """Build the optional CCTV preview card of the active stage cameras."""
+        self._camera_card = self._build_card(
+            CAMERA_SECTION_TITLE,
+            [
+                self._camera_row,
+                ft.Row(
+                    controls=[self._camera_button, self._camera_auto_switch],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ],
+            subtitle=CAMERA_SECTION_SUBTITLE,
+        )
+        self._camera_card.visible = self.state.camera_available
+        return self._camera_card
 
     def _build_preview_card(self) -> ft.Control:
         return self._build_card(

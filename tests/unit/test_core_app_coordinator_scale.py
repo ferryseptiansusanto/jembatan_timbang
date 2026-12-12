@@ -11,9 +11,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from core import app_coordinator as app_module
 from core import shell_state
 from core.app_coordinator import AppCoordinator
 from hardware.serial_reader import ScaleReading
@@ -356,4 +359,111 @@ def test_window_close_event_stops_the_scale_reader() -> None:
     assert coordinator.state.weight_kg is None
     assert coordinator.state.scale_status == shell_state.SCALE_STATUS_DISCONNECTED
 
+
+
+# ---------------------------------------------------------------------------
+# Live reload of the indicator configuration (Settings menu)
+# ---------------------------------------------------------------------------
+def install_fake_reader(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Replace ``app_coordinator.ScaleReader`` and return the created readers."""
+    created: list[Any] = []
+
+    class FakeReader(StubScaleReader):
+        def __init__(self, config: object = None, **kwargs: object) -> None:
+            is_simulator = bool(getattr(config, "is_simulator", False))
+            super().__init__(is_simulator=is_simulator)
+            self.config = config
+            created.append(self)
+
+    monkeypatch.setattr(app_module, "ScaleReader", FakeReader)
+    return created
+
+
+def test_restart_scale_reader_uses_the_stored_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = RecordingPage()
+    coordinator = AppCoordinator(page)
+    created = install_fake_reader(monkeypatch)
+    previous = StubScaleReader()
+    coordinator.start_scale_reader(previous)
+
+    config = coordinator.restart_scale_reader(
+        SimpleNamespace(com_port="COM7", baudrate=19200)
+    )
+
+    assert config.com_port == "COM7"
+    assert config.baudrate == 19200
+    assert previous.close_calls == 1
+    assert coordinator.scale_reader is created[0]
+    assert created[0].open_calls >= 1
+    assert page.scheduled == ["_poll_scale_loop", "_poll_scale_loop"]
+    assert coordinator.is_scale_polling is True
+
+
+def test_restart_scale_reader_without_a_row_falls_back_to_the_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = AppCoordinator(RecordingPage())
+    created = install_fake_reader(monkeypatch)
+
+    config = coordinator.restart_scale_reader(None)
+
+    assert created[0].config is config
+    assert config.baudrate > 0
+
+
+def test_apply_scale_config_replaces_the_reader_without_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = FakePage()
+    coordinator = AppCoordinator(page)
+    created = install_fake_reader(monkeypatch)
+    previous = StubScaleReader()
+    coordinator.start_scale_reader(previous)
+
+    config = asyncio.run(
+        coordinator.apply_scale_config(
+            SimpleNamespace(com_port="COM4", baudrate=9600)
+        )
+    )
+
+    assert config.com_port == "COM4"
+    assert config.baudrate == 9600
+    assert previous.close_calls == 1
+    assert coordinator.scale_reader is created[0]
+    assert created[0].open_calls >= 1
+    assert coordinator.is_scale_polling is True
+    assert "_poll_scale_loop" in page.tasks
+
+
+def test_apply_scale_config_closes_the_new_reader_when_the_app_is_closing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = AppCoordinator(RecordingPage())
+    created = install_fake_reader(monkeypatch)
+    coordinator._closing = True
+
+    asyncio.run(
+        coordinator.apply_scale_config(
+            SimpleNamespace(com_port="COM4", baudrate=9600)
+        )
+    )
+
+    assert created[0].close_calls == 1
+    assert coordinator.scale_reader is None
+    assert coordinator.is_scale_polling is False
+
+
+def test_a_replaced_polling_loop_stops_reading_the_old_reader() -> None:
+    coordinator = AppCoordinator(FakePage())
+    stale = StubScaleReader()
+    coordinator._scale_reader = stale
+    coordinator._scale_running = True
+    stale_generation = coordinator._scale_generation
+    coordinator._scale_generation += 1
+
+    asyncio.run(coordinator._poll_scale_loop(stale_generation))
+
+    assert stale.read_once_calls == 0
 

@@ -30,6 +30,10 @@ from models.master import Material, Partner, PartnerType, ScaleConfig
 from models.transaction import (
     AuditLog,
     FlowType,
+    PhotoRole,
+    PhotoSource,
+    PhotoStage,
+    TicketPhoto,
     TicketStatus,
     WeighingTicket,
 )
@@ -44,7 +48,9 @@ from modules.history.history_state import (
     EXPORT_XLSX,
     GROUP_MATERIAL,
     GROUP_PARTNER,
-    PHOTO_KIND_CCTV_IN,
+    PHOTO_KIND_DO,
+    PHOTO_KIND_LOAD_OUT,
+    PHOTO_KIND_PLATE_IN,
     TAB_RECAP,
     HistoryState,
 )
@@ -113,6 +119,31 @@ def logic(
     )
 
 
+PHOTO_FOLDER = "2026/12"
+DO_PATH = f"{PHOTO_FOLDER}/WB-20261208-0001_DO_in.jpg"
+PLATE_IN_PATH = f"{PHOTO_FOLDER}/WB-20261208-0001_PLATE_in.jpg"
+LOAD_OUT_PATH = f"{PHOTO_FOLDER}/WB-20261208-0001_LOAD_out.jpg"
+
+
+def make_photo(
+    role: PhotoRole,
+    stage: PhotoStage,
+    path: str,
+    source: PhotoSource = PhotoSource.CAMERA,
+) -> TicketPhoto:
+    """Build one stored photo row of a ticket."""
+    return TicketPhoto(role=role, stage=stage, source=source, path=path)
+
+
+def default_photos() -> list[TicketPhoto]:
+    """Surat Jalan upload plus the plate and load camera snapshots."""
+    return [
+        make_photo(PhotoRole.DO, PhotoStage.IN, DO_PATH, PhotoSource.UPLOAD),
+        make_photo(PhotoRole.PLATE, PhotoStage.IN, PLATE_IN_PATH),
+        make_photo(PhotoRole.LOAD, PhotoStage.OUT, LOAD_OUT_PATH),
+    ]
+
+
 def make_ticket(**overrides: Any) -> WeighingTicket:
     """Build a valid ticket row; closed tickets get a consistent gross/tare."""
     values: dict[str, Any] = {
@@ -131,7 +162,7 @@ def make_ticket(**overrides: Any) -> WeighingTicket:
         "weight_variance": Decimal("-50.00"),
         "do_number": "DO-2026-001",
         "driver_name": "Budi",
-        "do_photo_path": "2026/12/WB-20261208-0001_sj.jpg",
+        "photos": default_photos(),
     }
     values.update(overrides)
     return WeighingTicket(**values)
@@ -182,7 +213,6 @@ def data(session: Session) -> SimpleNamespace:
         material_id=material_pasir.id,
         operator_in_id=operator.id,
         operator_out_id=supervisor.id,
-        cctv_in_path="2026/12/WB-20261208-0001_in.jpg",
     )
     outbound = make_ticket(
         ticket_no="WB-20261207-0002",
@@ -201,7 +231,7 @@ def data(session: Session) -> SimpleNamespace:
         supplier_weight=None,
         weight_variance=None,
         do_number=None,
-        do_photo_path=None,
+        photos=[],
     )
     open_ticket = make_ticket(
         ticket_no="WB-20261209-0003",
@@ -220,7 +250,7 @@ def data(session: Session) -> SimpleNamespace:
         supplier_weight=None,
         weight_variance=None,
         do_number=None,
-        do_photo_path=None,
+        photos=[],
     )
     void_ticket = make_ticket(
         ticket_no="WB-20261206-0004",
@@ -238,7 +268,7 @@ def data(session: Session) -> SimpleNamespace:
         weight_variance=None,
         void_reason="Salah input plat nomor.",
         do_number=None,
-        do_photo_path=None,
+        photos=[],
     )
     zero_net = make_ticket(
         ticket_no="WB-20261205-0005",
@@ -256,7 +286,7 @@ def data(session: Session) -> SimpleNamespace:
         weight_variance=None,
         is_zero_net=True,
         do_number=None,
-        do_photo_path=None,
+        photos=[],
     )
     session.add_all([closed, outbound, open_ticket, void_ticket, zero_net])
     session.commit()
@@ -549,17 +579,15 @@ def test_preview_photo_with_a_remote_base_url(
     state.base_image_url = "http://server/gambar"
 
     assert logic.refresh_tickets() is True
-    preview = logic.preview_photo(data.closed_id, PHOTO_KIND_CCTV_IN)
+    preview = logic.preview_photo(data.closed_id, PHOTO_KIND_PLATE_IN)
 
     assert preview is not None
     assert preview.ticket_no == "WB-20261208-0001"
-    assert preview.label == "Snapshot CCTV Timbang 1"
+    assert preview.label == "Foto Nomor Polisi Timbang 1"
     assert preview.is_remote is True
     assert preview.exists is True
     assert preview.is_missing is False
-    assert preview.source == (
-        "http://server/gambar/2026/12/WB-20261208-0001_in.jpg"
-    )
+    assert preview.source == f"http://server/gambar/{PLATE_IN_PATH}"
     assert state.has_photo_preview is True
 
 
@@ -569,9 +597,7 @@ def test_preview_photo_finds_a_file_in_the_shared_folder(
     settings: Settings,
     data: SimpleNamespace,
 ) -> None:
-    target = Path(settings.base_image_url) / (
-        "2026/12/WB-20261208-0001_sj.jpg"
-    )
+    target = Path(settings.base_image_url) / DO_PATH
 
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"jpeg")
@@ -606,10 +632,24 @@ def test_preview_photo_without_a_snapshot(
     state: HistoryState,
     data: SimpleNamespace,
 ) -> None:
-    assert logic.preview_photo(data.open_id, PHOTO_KIND_CCTV_IN) is None
+    assert logic.preview_photo(data.open_id, PHOTO_KIND_PLATE_IN) is None
 
     assert "tidak tersedia untuk tiket ini." in state.error_message
     assert state.has_photo_preview is False
+
+
+def test_ticket_row_exposes_every_stored_photo(
+    logic: HistoryLogic,
+    state: HistoryState,
+    data: SimpleNamespace,
+) -> None:
+    assert logic.refresh_tickets() is True
+    row = next(r for r in state.tickets if r.ticket_id == data.closed_id)
+
+    assert row.photo_path(PHOTO_KIND_DO) == DO_PATH
+    assert row.photo_path(PHOTO_KIND_PLATE_IN) == PLATE_IN_PATH
+    assert row.photo_path(PHOTO_KIND_LOAD_OUT) == LOAD_OUT_PATH
+    assert row.has_photo(PHOTO_KIND_DO) is True
 
 
 def test_preview_photo_requires_a_selected_ticket(

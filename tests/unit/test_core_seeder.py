@@ -10,8 +10,25 @@ from core import seeder
 
 def test_main_returns_success_code(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(seeder, "seed_default_admin", lambda: True)
+    monkeypatch.setattr(seeder, "seed_default_cameras", lambda: 3)
 
     assert seeder.main() == 0
+
+
+def test_main_seeds_the_cameras_after_the_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        seeder, "seed_default_admin", lambda: calls.append("admin") or True
+    )
+    monkeypatch.setattr(
+        seeder, "seed_default_cameras", lambda: calls.append("cameras") or 3
+    )
+
+    assert seeder.main() == 0
+    assert calls == ["admin", "cameras"]
 
 
 def test_main_returns_failure_code_on_validation_error(

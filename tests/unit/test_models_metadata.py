@@ -11,9 +11,16 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import Boolean, DateTime, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, Integer, Numeric, String, Text
 
-from models import AuditLog, Base, ScaleConfig, User, UserRole
+from models import (
+    AuditLog,
+    Base,
+    ScaleConfig,
+    User,
+    UserRole,
+    WeighingTicket,
+)
 
 EXPECTED_TABLES = {
     "users",
@@ -26,6 +33,9 @@ EXPECTED_TABLES = {
     "materials",
     # Task T3.2.1 weighing transactions (``20-2-weighbridge-domain.md``)
     "weighing_tickets",
+    # Task 5.5.1 role based cameras and the five photos of one ticket
+    "cameras",
+    "weighing_ticket_photos",
 }
 
 
@@ -102,10 +112,17 @@ def test_scale_config_plugin_defaults_are_disabled() -> None:
 def test_scale_config_image_paths_are_strings() -> None:
     columns = Base.metadata.tables["scale_configs"].columns
 
-    for name in ("base_image_url", "cctv_in_url", "cctv_out_url"):
-        assert isinstance(columns[name].type, String)
-        assert columns[name].type.length == 255
+    assert isinstance(columns["base_image_url"].type, String)
+    assert columns["base_image_url"].type.length == 255
+
     assert isinstance(columns["rfid_anpr_endpoint"].type, String)
+
+
+def test_scale_config_no_longer_stores_camera_urls() -> None:
+    columns = Base.metadata.tables["scale_configs"].columns
+
+    for name in ("cctv_in_url", "cctv_out_url"):
+        assert name not in columns
 
 
 def test_scale_config_check_constraints_are_named() -> None:
@@ -117,12 +134,32 @@ def test_scale_config_check_constraints_are_named() -> None:
 
     assert names == {
         "ck_scale_configs_baudrate_positive",
+        "ck_scale_configs_data_bits_range",
+        "ck_scale_configs_flow_control_known",
         "ck_scale_configs_loadcell_capacity_positive",
         "ck_scale_configs_loadcell_count_positive",
         "ck_scale_configs_loadcell_error_percent_non_negative",
         "ck_scale_configs_min_net_weight_non_negative",
+        "ck_scale_configs_parity_known",
         "ck_scale_configs_stability_tolerance_non_negative",
+        "ck_scale_configs_stop_bits_known",
     }
+
+
+def test_scale_config_defaults_to_8n1_without_flow_control() -> None:
+    columns = Base.metadata.tables["scale_configs"].columns
+
+    assert columns["data_bits"].default.arg == 8
+    assert isinstance(columns["data_bits"].type, Integer)
+    assert columns["parity"].default.arg == "N"
+    assert isinstance(columns["parity"].type, String)
+    assert columns["parity"].type.length == 1
+    assert columns["stop_bits"].default.arg == "1"
+    assert columns["stop_bits"].type.length == 3
+    assert columns["flow_control"].default.arg == "NONE"
+    assert columns["flow_control"].type.length == 10
+    for name in ("data_bits", "parity", "stop_bits", "flow_control"):
+        assert columns[name].nullable is False
 
 
 def test_scale_config_defaults_match_the_blueprint() -> None:
@@ -140,8 +177,6 @@ def test_scale_config_instance_starts_without_plugin_configuration() -> None:
     config = ScaleConfig()
 
     assert config.base_image_url is None
-    assert config.cctv_in_url is None
-    assert config.cctv_out_url is None
     assert config.gate_endpoint_url is None
     assert config.rfid_anpr_endpoint is None
 
@@ -219,3 +254,116 @@ def test_user_and_audit_log_repr_are_readable() -> None:
 
     assert "username='admin'" in repr(user)
     assert "action='LOGIN'" in repr(entry)
+
+
+# ---------------------------------------------------------------------------
+# Task 5.5.1 - role based cameras and per ticket photos
+# ---------------------------------------------------------------------------
+def test_camera_role_and_code_are_unique() -> None:
+    cameras = Base.metadata.tables["cameras"]
+
+    assert cameras.columns["role"].unique is True
+    assert cameras.columns["code"].unique is True
+
+
+def test_camera_source_is_an_optional_short_string() -> None:
+    source = Base.metadata.tables["cameras"].columns["source"]
+
+    assert isinstance(source.type, String)
+    assert source.type.length == 255
+    assert source.nullable is True
+    assert source.default is None
+
+
+def test_camera_capture_parameters_use_the_blueprint_defaults() -> None:
+    columns = Base.metadata.tables["cameras"].columns
+
+    assert columns["capture_width"].default.arg == 1280
+    assert columns["capture_height"].default.arg == 720
+    assert columns["jpeg_quality"].default.arg == 85
+    assert columns["rotate_deg"].default.arg == 0
+    assert columns["sort_order"].default.arg == 0
+    assert isinstance(columns["timeout_s"].type, Numeric)
+    assert columns["timeout_s"].default.arg == Decimal("5.00")
+    assert columns["trigger_stage"].default.arg == "BOTH"
+    assert columns["is_enabled"].default.arg is False
+    assert columns["show_preview"].default.arg is True
+    for name in ("flip_horizontal", "flip_vertical"):
+        assert isinstance(columns[name].type, Boolean)
+        assert columns[name].default.arg is False
+
+
+def test_camera_check_constraints_are_named() -> None:
+    names = {
+        constraint.name
+        for constraint in Base.metadata.tables["cameras"].constraints
+        if constraint.name and constraint.name.startswith("ck_")
+    }
+
+    assert names == {
+        "ck_cameras_camera_role",
+        "ck_cameras_camera_trigger",
+        "ck_cameras_capture_height_range",
+        "ck_cameras_capture_width_range",
+        "ck_cameras_jpeg_quality_range",
+        "ck_cameras_rotate_known",
+        "ck_cameras_timeout_positive",
+    }
+
+
+def test_camera_enums_are_stored_as_varchar() -> None:
+    columns = Base.metadata.tables["cameras"].columns
+
+    assert columns["role"].type.enums == ["PLATE", "LOAD", "DO"]
+    assert columns["role"].type.native_enum is False
+    assert columns["trigger_stage"].type.enums == ["IN", "OUT", "BOTH"]
+    assert columns["trigger_stage"].type.native_enum is False
+
+
+def test_ticket_photo_slot_is_unique_per_role_stage_and_source() -> None:
+    constraints = [
+        constraint
+        for constraint in Base.metadata.tables[
+            "weighing_ticket_photos"
+        ].constraints
+        if constraint.name == "uq_weighing_ticket_photos_photo_slot"
+    ]
+
+    assert len(constraints) == 1
+    assert [column.name for column in constraints[0].columns] == [
+        "ticket_id",
+        "role",
+        "stage",
+        "source",
+    ]
+
+
+def test_ticket_photo_foreign_keys_declare_ondelete() -> None:
+    table = Base.metadata.tables["weighing_ticket_photos"]
+    foreign_keys = {key.parent.name: key for key in table.foreign_keys}
+
+    assert foreign_keys["ticket_id"].column.table.name == "weighing_tickets"
+    assert foreign_keys["ticket_id"].ondelete == "CASCADE"
+    assert foreign_keys["camera_id"].column.table.name == "cameras"
+    assert foreign_keys["camera_id"].ondelete == "SET NULL"
+    assert table.columns["camera_id"].nullable is True
+    assert table.columns["ticket_id"].nullable is False
+
+
+def test_ticket_photo_stores_a_relative_path_without_blob() -> None:
+    columns = Base.metadata.tables["weighing_ticket_photos"].columns
+
+    assert isinstance(columns["path"].type, String)
+    assert columns["path"].type.length == 255
+    assert columns["path"].nullable is False
+    assert columns["captured_at"].type.timezone is True
+    assert columns["source"].type.enums == ["CAMERA", "UPLOAD"]
+    assert columns["stage"].type.enums == ["IN", "OUT"]
+
+
+def test_ticket_relationship_deletes_its_photos_with_it() -> None:
+    photos = WeighingTicket.photos.property
+
+    assert photos.cascade.delete_orphan is True
+    assert photos.passive_deletes is True
+    assert photos.mapper.class_.__tablename__ == "weighing_ticket_photos"

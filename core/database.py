@@ -17,14 +17,19 @@ import logging
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Final
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, inspect, text
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.config import get_settings, mask_database_url
-from core.exceptions import ConfigurationError, DatabaseConnectionError
+from core.exceptions import (
+    ConfigurationError,
+    DatabaseConnectionError,
+    MigrationError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,19 @@ MAX_OVERFLOW = 20
 POOL_RECYCLE_SECONDS = 1800
 CONNECT_TIMEOUT_SECONDS = 5
 APPLICATION_NAME = "jembatan_timbang"
+
+SCHEMA_REVISION_TABLE: Final = "alembic_version"
+#: Alembic head the running code was written against (Task 5.5.2).
+EXPECTED_SCHEMA_REVISION: Final = "c1a2b3d4e5f6"
+SCHEMA_MISSING_MESSAGE: Final = (
+    "Skema database belum dimigrasikan. Jalankan 'uv run alembic upgrade head' "
+    "sebelum memulai aplikasi."
+)
+SCHEMA_STALE_MESSAGE: Final = (
+    "Skema database masih revisi '{found}', aplikasi membutuhkan '{expected}'. "
+    "Jalankan 'uv run alembic upgrade head' sebelum memulai aplikasi."
+)
+SCHEMA_READ_FAILED_MESSAGE: Final = "Revisi skema database tidak dapat dibaca."
 
 _engine_lock = threading.Lock()
 _engine: Engine | None = None
@@ -175,3 +193,60 @@ def verify_connection(engine: Engine | None = None) -> None:
             "Gagal terhubung ke database PostgreSQL. Periksa jaringan dan kredensial.",
             details=mask_database_url(str(target.url)),
         ) from exc
+
+
+@contextmanager
+def _connect(engine: Engine) -> Iterator[Connection]:
+    """Open a connection, mapping pool/network failures to a friendly error."""
+    try:
+        connection = engine.connect()
+    except OperationalError as exc:
+        raise DatabaseConnectionError(
+            "Gagal terhubung ke database PostgreSQL. Periksa jaringan dan kredensial.",
+            details=mask_database_url(str(engine.url)),
+        ) from exc
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+def read_schema_revision(engine: Engine | None = None) -> str | None:
+    """Return the Alembic revision applied to the database.
+
+    ``None`` means the ``alembic_version`` table does not exist yet, i.e. the
+    database was never migrated. An unreachable server raises
+    :class:`DatabaseConnectionError`; a readable but broken schema raises
+    :class:`MigrationError`.
+    """
+    target = engine or get_engine()
+    try:
+        with _connect(target) as connection:
+            if not inspect(connection).has_table(SCHEMA_REVISION_TABLE):
+                return None
+            revision = connection.execute(
+                text(f"SELECT version_num FROM {SCHEMA_REVISION_TABLE}")
+            ).scalar()
+    except SQLAlchemyError as exc:
+        logger.warning("Schema revision read failed: %s", exc.__class__.__name__)
+        raise MigrationError(SCHEMA_READ_FAILED_MESSAGE) from exc
+    return str(revision) if revision else None
+
+
+def verify_schema_revision(engine: Engine | None = None) -> str:
+    """Raise :class:`MigrationError` unless the schema is at the code head.
+
+    The guard keeps a freshly deployed client from ever running the new code
+    against an old database (see ``.cline/roadmap.md`` Task 5.5.2).
+    """
+    found = read_schema_revision(engine)
+    if found == EXPECTED_SCHEMA_REVISION:
+        return found
+    if found is None:
+        raise MigrationError(SCHEMA_MISSING_MESSAGE)
+    raise MigrationError(
+        SCHEMA_STALE_MESSAGE.format(
+            found=found, expected=EXPECTED_SCHEMA_REVISION
+        )
+    )
+

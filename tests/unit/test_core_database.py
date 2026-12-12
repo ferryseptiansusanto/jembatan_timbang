@@ -9,18 +9,33 @@ unreachable server raises a friendly error without leaking the password.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from pathlib import Path
+
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import Engine, create_engine, text
 
 from core.database import (
+    EXPECTED_SCHEMA_REVISION,
     MAX_OVERFLOW,
     POOL_SIZE,
+    SCHEMA_READ_FAILED_MESSAGE,
     check_connection,
     create_database_engine,
     normalise_database_url,
+    read_schema_revision,
     verify_connection,
+    verify_schema_revision,
 )
-from core.exceptions import ConfigurationError, DatabaseConnectionError
+from core.exceptions import (
+    ConfigurationError,
+    DatabaseConnectionError,
+    MigrationError,
+)
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 POSTGRES_URL = "postgresql+psycopg://weigh:rahasia@127.0.0.1:5432/timbang"
 UNREACHABLE_URL = "postgresql+psycopg://weigh:rahasia@127.0.0.1:1/timbang"
 
@@ -117,3 +132,107 @@ def test_verify_connection_raises_friendly_error_and_masks_password() -> None:
         assert "***" in message
     finally:
         engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Schema revision guard (Task 5.5.2)
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def sqlite_engine() -> Iterator[Engine]:
+    """In-memory engine standing in for the ``alembic_version`` table."""
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def test_read_schema_revision_returns_none_without_the_table(
+    sqlite_engine: Engine,
+) -> None:
+    assert read_schema_revision(sqlite_engine) is None
+
+
+def test_read_schema_revision_returns_the_stored_revision(
+    sqlite_engine: Engine,
+) -> None:
+    _write_version(sqlite_engine, EXPECTED_SCHEMA_REVISION)
+
+    assert read_schema_revision(sqlite_engine) == EXPECTED_SCHEMA_REVISION
+
+
+def test_verify_schema_revision_accepts_the_expected_head(
+    sqlite_engine: Engine,
+) -> None:
+    _write_version(sqlite_engine, EXPECTED_SCHEMA_REVISION)
+
+    assert verify_schema_revision(sqlite_engine) == EXPECTED_SCHEMA_REVISION
+
+
+def test_verify_schema_revision_rejects_a_missing_schema(
+    sqlite_engine: Engine,
+) -> None:
+    with pytest.raises(MigrationError) as exc_info:
+        verify_schema_revision(sqlite_engine)
+
+    assert "belum dimigrasikan" in str(exc_info.value)
+    assert "alembic upgrade head" in str(exc_info.value)
+
+
+def test_verify_schema_revision_rejects_a_stale_schema(
+    sqlite_engine: Engine,
+) -> None:
+    _write_version(sqlite_engine, "b7f1c2d3e4a5")
+
+    with pytest.raises(MigrationError) as exc_info:
+        verify_schema_revision(sqlite_engine)
+
+    message = str(exc_info.value)
+    assert "b7f1c2d3e4a5" in message
+    assert EXPECTED_SCHEMA_REVISION in message
+
+
+def test_verify_schema_revision_translates_a_broken_table(
+    sqlite_engine: Engine,
+) -> None:
+    with sqlite_engine.begin() as connection:
+        connection.execute(text("CREATE TABLE alembic_version (noted TEXT)"))
+        connection.execute(text("INSERT INTO alembic_version VALUES ('x')"))
+
+    with pytest.raises(MigrationError) as exc_info:
+        verify_schema_revision(sqlite_engine)
+
+    assert SCHEMA_READ_FAILED_MESSAGE in str(exc_info.value)
+
+
+def test_expected_schema_revision_is_the_packaged_alembic_head() -> None:
+    config = Config(str(PROJECT_ROOT / "alembic.ini"))
+    config.set_main_option(
+        "script_location", str(PROJECT_ROOT / "alembic")
+    )
+
+    assert ScriptDirectory.from_config(config).get_heads() == [
+        EXPECTED_SCHEMA_REVISION
+    ]
+
+
+def test_read_schema_revision_maps_an_unreachable_server_to_a_friendly_error(
+) -> None:
+    engine = create_database_engine(UNREACHABLE_URL)
+    try:
+        with pytest.raises(DatabaseConnectionError) as exc_info:
+            read_schema_revision(engine)
+
+        assert "rahasia" not in str(exc_info.value)
+    finally:
+        engine.dispose()
+
+
+def _write_version(engine: Engine, revision: str) -> None:
+    """Create the ``alembic_version`` table holding ``revision``."""
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE alembic_version (version_num TEXT)"))
+        connection.execute(
+            text("INSERT INTO alembic_version VALUES (:revision)"),
+            {"revision": revision},
+        )

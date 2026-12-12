@@ -8,6 +8,11 @@ survive the deletion of an account.
 Task T3.2.1 adds ``WeighingTicket``: one row per two stage weighing transaction
 (``OPEN`` after Timbang 1, ``CLOSED`` after Timbang 2) including the Surat Jalan
 (DO) data and the relative image paths of the document photo (``20-1``/``20-2``).
+
+Task 5.5.1 adds ``TicketPhoto``: one row per captured photo, keyed by the camera
+role (``PLATE``/``LOAD``/``DO``), the weighing stage (``IN``/``OUT``) and the
+source (``CAMERA``/``UPLOAD``). Because the plate and load cameras fire at both
+stages, a ticket owns five photos instead of the two legacy path columns.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     false,
     func,
     text,
@@ -39,11 +45,15 @@ from models.master import MAX_PLATE_LENGTH, MIN_PLATE_LENGTH
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a circular import
     from models.auth import User
-    from models.master import Material, Partner
+    from models.master import Camera, Material, Partner
 
 __all__ = [
     "AuditLog",
     "FlowType",
+    "PhotoRole",
+    "PhotoSource",
+    "PhotoStage",
+    "TicketPhoto",
     "TicketStatus",
     "WeighingTicket",
     "build_ticket_no",
@@ -99,6 +109,60 @@ FLOW_TYPE_ENUM: Final = Enum(
     create_constraint=True,
     validate_strings=True,
     comment="Arah aliran barang: IN, OUT, atau ZERO_NET.",
+)
+
+
+class PhotoRole(StrEnum):
+    """Camera role that produced one ticket photo."""
+
+    PLATE = "PLATE"
+    LOAD = "LOAD"
+    DO = "DO"
+
+
+class PhotoStage(StrEnum):
+    """Weighing stage in which the photo was captured."""
+
+    IN = "IN"
+    OUT = "OUT"
+
+
+class PhotoSource(StrEnum):
+    """Origin of the stored photo file."""
+
+    CAMERA = "CAMERA"
+    UPLOAD = "UPLOAD"
+
+
+PHOTO_ROLE_ENUM: Final = Enum(
+    PhotoRole,
+    name="photo_role",
+    native_enum=False,
+    length=10,
+    values_callable=_enum_values,
+    create_constraint=True,
+    validate_strings=True,
+    comment="Peran foto: PLATE, LOAD, atau DO.",
+)
+PHOTO_STAGE_ENUM: Final = Enum(
+    PhotoStage,
+    name="photo_stage",
+    native_enum=False,
+    length=10,
+    values_callable=_enum_values,
+    create_constraint=True,
+    validate_strings=True,
+    comment="Tahap potret: IN (Timbang 1) atau OUT (Timbang 2).",
+)
+PHOTO_SOURCE_ENUM: Final = Enum(
+    PhotoSource,
+    name="photo_source",
+    native_enum=False,
+    length=10,
+    values_callable=_enum_values,
+    create_constraint=True,
+    validate_strings=True,
+    comment="Sumber foto: CAMERA (plugin) atau UPLOAD (berkas operator).",
 )
 
 
@@ -281,21 +345,6 @@ class WeighingTicket(Base, AuditMixin):
         nullable=True,
         comment="Netto - berat Surat Jalan (kg); negatif berarti susut.",
     )
-    do_photo_path: Mapped[str | None] = mapped_column(
-        String(MAX_RELATIVE_PATH_LENGTH),
-        nullable=True,
-        comment="Path relatif foto Surat Jalan di dalam BASE_IMAGE_URL.",
-    )
-    cctv_in_path: Mapped[str | None] = mapped_column(
-        String(MAX_RELATIVE_PATH_LENGTH),
-        nullable=True,
-        comment="Path relatif snapshot CCTV Timbang 1 (diisi Task T4.1.1).",
-    )
-    cctv_out_path: Mapped[str | None] = mapped_column(
-        String(MAX_RELATIVE_PATH_LENGTH),
-        nullable=True,
-        comment="Path relatif snapshot CCTV Timbang 2 (diisi Task T4.1.1).",
-    )
     weight_1: Mapped[Decimal | None] = mapped_column(
         Numeric(12, 2),
         nullable=True,
@@ -383,6 +432,13 @@ class WeighingTicket(Base, AuditMixin):
 
     partner: Mapped[Partner | None] = relationship(lazy="joined")
     material: Mapped[Material | None] = relationship(lazy="joined")
+    photos: Mapped[list[TicketPhoto]] = relationship(
+        back_populates="ticket",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        lazy="selectin",
+        order_by="TicketPhoto.captured_at",
+    )
 
     @property
     def is_open(self) -> bool:
@@ -398,4 +454,80 @@ class WeighingTicket(Base, AuditMixin):
         return (
             f"WeighingTicket(id={self.id!r}, ticket_no={self.ticket_no!r}, "
             f"plate_number={self.plate_number!r}, status={self.status!r})"
+        )
+
+
+class TicketPhoto(Base, AuditMixin):
+    """One stored photo of a weighing ticket (``20-1``/``20-3``).
+
+    A ticket owns up to five rows: ``PLATE`` and ``LOAD`` in both stages plus the
+    Surat Jalan document captured at the start of the weighing. ``source`` keeps
+    camera snapshots apart from documents the operator picked with the file
+    picker, so a digital DO never overwrites the camera evidence. ``path`` is
+    relative to ``BASE_IMAGE_URL`` - no binary ``BLOB`` is stored in PostgreSQL.
+
+    The ``uq_weighing_ticket_photos_photo_slot`` constraint allows exactly one
+    file per ``(ticket, role, stage, source)`` slot, so retaking a photo updates
+    the existing row instead of piling up duplicates.
+    """
+
+    __tablename__ = "weighing_ticket_photos"
+    __table_args__ = (
+        UniqueConstraint(
+            "ticket_id",
+            "role",
+            "stage",
+            "source",
+            name="uq_weighing_ticket_photos_photo_slot",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ticket_id: Mapped[int] = mapped_column(
+        ForeignKey("weighing_tickets.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="Tiket pemilik foto; dihapus bersama tiketnya.",
+    )
+    camera_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cameras.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="Kamera asal foto; NULL untuk unggahan operator.",
+    )
+    role: Mapped[PhotoRole] = mapped_column(
+        PHOTO_ROLE_ENUM,
+        nullable=False,
+        comment="Peran foto: PLATE, LOAD, atau DO.",
+    )
+    stage: Mapped[PhotoStage] = mapped_column(
+        PHOTO_STAGE_ENUM,
+        nullable=False,
+        comment="Tahap potret: IN (Timbang 1) atau OUT (Timbang 2).",
+    )
+    source: Mapped[PhotoSource] = mapped_column(
+        PHOTO_SOURCE_ENUM,
+        nullable=False,
+        comment="Sumber foto: CAMERA atau UPLOAD.",
+    )
+    path: Mapped[str] = mapped_column(
+        String(MAX_RELATIVE_PATH_LENGTH),
+        nullable=False,
+        comment="Path relatif berkas foto di dalam BASE_IMAGE_URL.",
+    )
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        comment="Waktu foto diambil (zona waktu server).",
+    )
+
+    ticket: Mapped[WeighingTicket] = relationship(back_populates="photos")
+    camera: Mapped[Camera | None] = relationship(back_populates="photos")
+
+    def __repr__(self) -> str:
+        return (
+            f"TicketPhoto(id={self.id!r}, ticket_id={self.ticket_id!r}, "
+            f"role={self.role!r}, stage={self.stage!r}, "
+            f"source={self.source!r})"
         )

@@ -43,8 +43,10 @@ from core import security
 from core.base_logic import BaseLogic
 from core.shell_state import format_weight_kg
 from hardware.plugins.base import PLUGIN_CONFIG_KEYS
+from hardware.plugins.camera_spec import CAMERA_ROLES, CameraSpec, camera_specs
 from models.auth import User, UserRole
 from models.master import (
+    Camera,
     Material,
     Partner,
     ScaleConfig,
@@ -60,6 +62,10 @@ from models.transaction import (
     TICKET_NO_PREFIX,
     AuditLog,
     FlowType,
+    PhotoRole,
+    PhotoSource,
+    PhotoStage,
+    TicketPhoto,
     TicketStatus,
     WeighingTicket,
     build_ticket_no,
@@ -284,6 +290,7 @@ ERROR_SNAPSHOT_PATH_TOO_LONG: Final = (
     "Path snapshot CCTV terlalu panjang (maksimal {length} karakter)."
 )
 ERROR_SNAPSHOT_STAGE: Final = "Tahap penimbangan '{stage}' tidak dikenal."
+ERROR_SNAPSHOT_ROLE: Final = "Peran foto kamera '{role}' tidak dikenal."
 
 
 # =============================================================================
@@ -909,7 +916,6 @@ class WeighingLogic(BaseLogic):
             material_id=values["material_id"],
             do_number=values["do_number"],
             supplier_weight=values["supplier_weight"],
-            do_photo_path=photo_path,
             weight_1=weight_1,
             time_1=moment,
             status=TicketStatus.OPEN,
@@ -917,6 +923,18 @@ class WeighingLogic(BaseLogic):
         )
         session.add(ticket)
         session.flush()
+        if photo_path:
+            # The uploaded Surat Jalan is a document (``UPLOAD``), so a later
+            # camera snapshot of the ``DO`` role never overwrites it.
+            self._upsert_photo(
+                session,
+                ticket,
+                role=PhotoRole.DO,
+                stage=PhotoStage.IN,
+                source=PhotoSource.UPLOAD,
+                path=photo_path,
+                moment=moment,
+            )
         _insert_audit(
             session,
             user_id=self.user_id,
@@ -1480,26 +1498,77 @@ class WeighingLogic(BaseLogic):
                 values[column] = "" if raw is None else str(raw).strip()
         return values
 
-    def attach_cctv_snapshot(
+    def read_camera_specs(self) -> tuple[CameraSpec, ...]:
+        """Return the ``cameras`` rows as immutable plugin specs.
+
+        The hardware layer never touches SQLAlchemy (``02-architecture-mvvc.md``),
+        so the logic maps each row onto a
+        :class:`~hardware.plugins.camera_spec.CameraSpec` ordered by
+        ``cameras.sort_order``. An empty table simply returns ``()``: the
+        weighing screen then hides the preview cards.
+        """
+        return self._read(self._select_camera_specs)
+
+    @staticmethod
+    def _select_camera_specs(session: Session) -> tuple[CameraSpec, ...]:
+        """Select every camera of the station as a plugin spec."""
+        rows = session.scalars(
+            select(Camera).order_by(Camera.sort_order, Camera.id)
+        ).all()
+        return camera_specs(rows)
+
+    def attach_snapshots(
         self,
         ticket_no: str | None,
-        relative_path: str | None,
+        paths: Mapping[str, str],
         *,
         stage: str = STAGE_IN,
-    ) -> str | None:
-        """Record the relative CCTV snapshot path of ``stage`` on the ticket.
+    ) -> dict[str, str]:
+        """Store one relative snapshot path per camera role of ``stage``.
 
-        The path comes from :meth:`hardware.plugins.base.
-        HardwarePluginManager.capture_snapshot`; only the relative path reaches
-        the database, the JPEG itself stays in ``BASE_IMAGE_URL``
-        (``20-1-app-blueprint.md``). A ``ValueError`` is raised for an invalid
-        argument so the coordinator can turn it into a soft plugin notice.
+        ``paths`` comes from :meth:`hardware.plugins.base.
+        HardwarePluginManager.capture_snapshots` (``{role: relative_path}``);
+        every entry becomes a ``weighing_ticket_photos`` row with source
+        ``CAMERA``. Only the relative path reaches the database, the JPEG itself
+        stays in ``BASE_IMAGE_URL`` (``20-1-app-blueprint.md``). A ``ValueError``
+        is raised for an invalid argument so the coordinator can turn it into a
+        soft plugin notice.
         """
         ticket_key = (ticket_no or "").strip()
         if not ticket_key:
             raise ValueError(ERROR_SNAPSHOT_TICKET_REQUIRED)
         if stage not in (STAGE_IN, STAGE_OUT):
             raise ValueError(ERROR_SNAPSHOT_STAGE.format(stage=stage))
+        cleaned = {
+            role: self._snapshot_path(role, path)
+            for role, path in (paths or {}).items()
+        }
+        if not cleaned:
+            raise ValueError(ERROR_SNAPSHOT_PATH_REQUIRED)
+        stored = self._mutate(
+            partial(
+                self._persist_snapshot_paths,
+                ticket_no=ticket_key,
+                paths=cleaned,
+                stage=stage,
+            )
+        )
+        if not stored:
+            return {}
+        logger.info(
+            "Path snapshot CCTV tiket %s (%s) tersimpan: %s",
+            ticket_key,
+            stage,
+            ", ".join(sorted(stored)),
+        )
+        return stored
+
+    @staticmethod
+    def _snapshot_path(role: str, relative_path: str) -> str:
+        """Validate one ``{role: relative_path}`` entry of a snapshot batch."""
+        key = (role or "").strip().upper()
+        if key not in CAMERA_ROLES:
+            raise ValueError(ERROR_SNAPSHOT_ROLE.format(role=role))
         path = (relative_path or "").strip()
         if not path:
             raise ValueError(ERROR_SNAPSHOT_PATH_REQUIRED)
@@ -1509,44 +1578,78 @@ class WeighingLogic(BaseLogic):
                     length=MAX_RELATIVE_PATH_LENGTH
                 )
             )
-        stored = self._mutate(
-            partial(
-                self._persist_cctv_path,
-                ticket_no=ticket_key,
-                relative_path=path,
-                stage=stage,
-            )
-        )
-        if stored is None:
-            return None
-        logger.info(
-            "Path snapshot CCTV %s tiket %s tersimpan: %s",
-            stage,
-            ticket_key,
-            stored,
-        )
-        return stored
+        return path
 
-    @staticmethod
-    def _persist_cctv_path(
+    @classmethod
+    def _persist_snapshot_paths(
+        cls,
         session: Session,
         *,
         ticket_no: str,
-        relative_path: str,
+        paths: Mapping[str, str],
         stage: str,
-    ) -> str:
-        """Write the snapshot path of ``stage`` on the ticket row."""
+    ) -> dict[str, str]:
+        """Upsert one camera photo row per role of the snapshot batch."""
         ticket = session.scalars(
             select(WeighingTicket).where(WeighingTicket.ticket_no == ticket_no)
         ).first()
         if ticket is None:
             raise ValueError(ERROR_ROW_NOT_FOUND)
-        if stage == STAGE_IN:
-            ticket.cctv_in_path = relative_path
-        else:
-            ticket.cctv_out_path = relative_path
+        moment = datetime.now(UTC)
+        for role, path in paths.items():
+            cls._upsert_photo(
+                session,
+                ticket,
+                role=PhotoRole(role),
+                stage=PhotoStage(stage),
+                source=PhotoSource.CAMERA,
+                path=path,
+                moment=moment,
+            )
         session.flush()
-        return relative_path
+        return {role: path for role, path in paths.items()}
+
+    @staticmethod
+    def _upsert_photo(
+        session: Session,
+        ticket: WeighingTicket,
+        *,
+        role: PhotoRole,
+        stage: PhotoStage,
+        source: PhotoSource,
+        path: str,
+        moment: datetime | None = None,
+    ) -> TicketPhoto:
+        """Insert or refresh the photo row of one ``(role, stage, source)`` slot.
+
+        ``uq_weighing_ticket_photos_photo_slot`` allows a single file per slot,
+        so retaking a snapshot overwrites the stored row instead of piling up
+        duplicates.
+        """
+        photo = session.scalars(
+            select(TicketPhoto).where(
+                TicketPhoto.ticket_id == ticket.id,
+                TicketPhoto.role == role,
+                TicketPhoto.stage == stage,
+                TicketPhoto.source == source,
+            )
+        ).first()
+        if photo is None:
+            photo = TicketPhoto(
+                ticket_id=ticket.id,
+                role=role,
+                stage=stage,
+                source=source,
+                path=path,
+                captured_at=moment or datetime.now(UTC),
+            )
+            session.add(photo)
+            session.flush()
+            return photo
+        photo.path = path
+        photo.captured_at = moment or datetime.now(UTC)
+        session.flush()
+        return photo
 
 
 

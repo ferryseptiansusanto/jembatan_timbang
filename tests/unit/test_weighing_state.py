@@ -9,6 +9,7 @@ the Coordinator triggers without a GUI page
 from __future__ import annotations
 
 import inspect
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
@@ -809,6 +810,224 @@ def test_signature_ignores_the_dialog_entries() -> None:
     state.begin_close_decision(_sample_close_request())
 
     assert state.signature() != before
+
+
+# -----------------------------------------------------------------------------
+# On screen CCTV preview (Task 5.4.2 + Task J.2 role based cameras)
+# -----------------------------------------------------------------------------
+PREVIEW_MOMENT = datetime(2026, 12, 11, 9, 15, 30)
+PREVIEW_FRAME = b"\xff\xd8\xff\xe0preview-frame"
+PLATE_ROLE = weighing_state.CAMERA_ROLE_PLATE
+LOAD_ROLE = weighing_state.CAMERA_ROLE_LOAD
+DO_ROLE = weighing_state.CAMERA_ROLE_DO
+
+
+def test_camera_preview_is_hidden_by_default() -> None:
+    state = WeighingState()
+
+    assert state.camera_available is False
+    assert state.has_camera_frame is False
+    assert state.camera_auto is False
+    assert state.camera_stage == STAGE_IN
+    assert state.camera_stage_label == weighing_state.CAMERA_STAGE_LABELS[STAGE_IN]
+    assert state.camera_roles == ()
+    assert state.camera_summary_for(PLATE_ROLE) == (
+        weighing_state.CAMERA_ROLE_UNAVAILABLE_TEXT
+    )
+
+
+def test_set_camera_roles_normalises_dedupes_and_ignores_unknown_roles() -> None:
+    state = WeighingState(camera_available=True)
+
+    state.set_camera_roles([" load ", PLATE_ROLE, "LOAD"])
+    state.set_camera_roles([PLATE_ROLE, "load", "BOGUS"])
+
+    assert state.camera_roles == (PLATE_ROLE, LOAD_ROLE)
+    assert state.is_camera_role_visible("plate") is True
+    assert state.is_camera_role_visible(DO_ROLE) is False
+
+
+def test_set_camera_roles_drops_the_frames_of_roles_that_stop_firing() -> None:
+    state = WeighingState(camera_available=True)
+    state.set_camera_roles([PLATE_ROLE, DO_ROLE])
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+    state.apply_camera_frame(DO_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    state.set_camera_roles([PLATE_ROLE])
+
+    assert state.camera_frame_for(PLATE_ROLE) == PREVIEW_FRAME
+    assert state.camera_frame_for(DO_ROLE) == b""
+    assert state.camera_status_for(DO_ROLE) == ""
+
+
+def test_apply_camera_frame_stores_the_frame_and_the_clock() -> None:
+    state = WeighingState(camera_available=True)
+    state.set_camera_roles([PLATE_ROLE])
+
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    assert state.has_camera_frame is True
+    assert state.camera_frame_for(PLATE_ROLE) == PREVIEW_FRAME
+    assert state.camera_status_for(PLATE_ROLE) == (
+        weighing_state.CAMERA_STATUS_LABEL.format(
+            time="09:15:30",
+            camera=weighing_state.CAMERA_ROLE_LABELS[PLATE_ROLE],
+        )
+    )
+    assert state.camera_summary_for(PLATE_ROLE) == state.camera_status_for(
+        PLATE_ROLE
+    )
+    assert state.camera_error_for(PLATE_ROLE) == ""
+    assert state.camera_error_for(LOAD_ROLE) == ""
+
+
+def test_apply_camera_frame_keeps_each_role_separate() -> None:
+    state = WeighingState(camera_available=True)
+
+    state.apply_camera_frame(LOAD_ROLE, b"\xff\xd8\xff\xe0load", PREVIEW_MOMENT)
+
+    assert state.camera_frame_for(LOAD_ROLE) == b"\xff\xd8\xff\xe0load"
+    assert state.camera_frame_for(PLATE_ROLE) == b""
+
+
+def test_camera_summary_for_prefers_the_status_of_a_visible_role() -> None:
+    state = WeighingState(camera_available=True)
+    state.set_camera_roles([LOAD_ROLE])
+    state.apply_camera_frame(LOAD_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    assert state.camera_summary_for(LOAD_ROLE) == state.camera_status_for(LOAD_ROLE)
+    assert state.camera_summary_for(PLATE_ROLE) == (
+        weighing_state.CAMERA_ROLE_UNAVAILABLE_TEXT
+    )
+
+
+def test_apply_camera_frame_rejects_an_unknown_role() -> None:
+    with pytest.raises(ValueError):
+        WeighingState().apply_camera_frame("BOGUS", PREVIEW_FRAME, PREVIEW_MOMENT)
+
+
+def test_apply_camera_frame_without_a_payload_reports_the_error() -> None:
+    state = WeighingState(camera_available=True)
+
+    state.apply_camera_frame(PLATE_ROLE, b"", PREVIEW_MOMENT)
+
+    assert state.has_camera_frame is False
+    assert state.camera_status_for(PLATE_ROLE) == ""
+    assert state.camera_error_for(PLATE_ROLE) == weighing_state.CAMERA_ERROR_TEXT
+    assert state.camera_summary_for(PLATE_ROLE) == (
+        weighing_state.CAMERA_ERROR_TEXT
+    )
+
+
+def test_set_camera_error_keeps_the_last_good_frame() -> None:
+    state = WeighingState(camera_available=True)
+    state.set_camera_roles([PLATE_ROLE])
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    state.set_camera_error(PLATE_ROLE, "   ")
+
+    assert state.camera_error_for(PLATE_ROLE) == weighing_state.CAMERA_ERROR_TEXT
+    assert state.has_camera_frame is True
+
+    state.set_camera_error(PLATE_ROLE, "  Kamera mati.  ")
+    assert state.camera_error_for(PLATE_ROLE) == "Kamera mati."
+
+
+def test_set_camera_error_without_a_role_marks_every_visible_card() -> None:
+    state = WeighingState(camera_available=True)
+    state.set_camera_roles([PLATE_ROLE, LOAD_ROLE])
+
+    state.set_camera_error("", "Kamera mati.")
+
+    assert state.camera_error_for(PLATE_ROLE) == "Kamera mati."
+    assert state.camera_error_for(LOAD_ROLE) == "Kamera mati."
+    assert state.camera_error_for(DO_ROLE) == ""
+
+
+def test_set_camera_stage_drops_the_previous_frame() -> None:
+    state = WeighingState(camera_available=True)
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    state.set_camera_stage(STAGE_OUT)
+
+    assert state.camera_stage == STAGE_OUT
+    assert state.camera_frame_for(PLATE_ROLE) == b""
+    assert state.camera_status_for(PLATE_ROLE) == ""
+    assert state.camera_error_for(PLATE_ROLE) == ""
+
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+    state.set_camera_stage(STAGE_OUT)
+
+    assert state.has_camera_frame is True
+
+
+def test_set_camera_stage_rejects_an_unknown_stage() -> None:
+    with pytest.raises(ValueError):
+        WeighingState().set_camera_stage("MIDDLE")
+
+
+def test_set_camera_available_false_drops_the_frame_and_the_auto_flag() -> None:
+    state = WeighingState(camera_available=True, camera_auto=True)
+    state.set_camera_roles([PLATE_ROLE])
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    state.set_camera_available(False)
+
+    assert state.camera_available is False
+    assert state.camera_auto is False
+    assert state.camera_roles == ()
+    assert state.camera_frame_for(PLATE_ROLE) == b""
+
+
+def test_set_camera_auto_requires_an_available_camera() -> None:
+    state = WeighingState()
+
+    state.set_camera_auto(True)
+
+    assert state.camera_auto is False
+
+    state.set_camera_available(True)
+    state.set_camera_auto(True)
+
+    assert state.camera_auto is True
+
+
+def test_clear_camera_frames_forgets_every_preview() -> None:
+    state = WeighingState(camera_available=True)
+    state.set_camera_roles([PLATE_ROLE, LOAD_ROLE])
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+    state.apply_camera_frame(LOAD_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    state.clear_camera_frames()
+
+    assert state.camera_frames == {}
+    assert state.camera_statuses == {}
+    assert state.camera_errors == {}
+    assert state.has_camera_frame is False
+
+
+def test_signature_tracks_the_visible_preview_state() -> None:
+    state = WeighingState(camera_available=True)
+    before = state.signature()
+
+    state.set_camera_roles([PLATE_ROLE])
+
+    assert state.signature() != before
+
+    after_roles = state.signature()
+    state.apply_camera_frame(PLATE_ROLE, PREVIEW_FRAME, PREVIEW_MOMENT)
+
+    assert state.signature() != after_roles
+
+    after_frame = state.signature()
+    state.camera_busy = True
+
+    assert state.signature() == after_frame
+
+    state.camera_busy = False
+    state.set_camera_auto(True)
+
+    assert state.signature() != after_frame
 
 
 

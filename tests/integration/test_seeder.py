@@ -9,8 +9,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core.config import get_settings
-from core.seeder import FALLBACK_PASSWORD, FALLBACK_PIN, seed_default_admin
-from models import User, UserRole
+from core.seeder import (
+    DEFAULT_CAMERAS,
+    FALLBACK_PASSWORD,
+    FALLBACK_PIN,
+    seed_default_admin,
+    seed_default_cameras,
+)
+from models import Camera, CameraRole, CameraTrigger, User, UserRole
 
 pytestmark = pytest.mark.integration
 
@@ -130,3 +136,89 @@ def test_seeder_rejects_invalid_pin(
         seed_default_admin(db_session)
 
     assert _user_count(db_session) == 0
+
+
+# ---------------------------------------------------------------------------
+# Task 5.5.1 - three functional cameras (PLATE / LOAD / DO)
+# ---------------------------------------------------------------------------
+def _camera_count(db_session: Session) -> int:
+    return db_session.scalar(select(func.count()).select_from(Camera)) or 0
+
+
+def test_camera_seeder_creates_the_three_roles(db_session: Session) -> None:
+    created = seed_default_cameras(db_session)
+    db_session.expire_all()
+
+    cameras = {
+        camera.role: camera for camera in db_session.scalars(select(Camera)).all()
+    }
+
+    assert created == len(DEFAULT_CAMERAS) == 3
+    assert set(cameras) == {CameraRole.PLATE, CameraRole.LOAD, CameraRole.DO}
+    assert cameras[CameraRole.PLATE].code == "CAM-PLAT"
+    assert cameras[CameraRole.LOAD].code == "CAM-MUATAN"
+    assert cameras[CameraRole.DO].code == "CAM-SJ"
+
+
+def test_camera_seeder_starts_disabled_without_a_source(db_session: Session) -> None:
+    seed_default_cameras(db_session)
+    db_session.expire_all()
+
+    cameras = db_session.scalars(select(Camera)).all()
+
+    assert cameras
+    for camera in cameras:
+        assert camera.is_enabled is False
+        assert camera.source is None
+        assert camera.trigger_stage in {
+            CameraTrigger.IN,
+            CameraTrigger.OUT,
+            CameraTrigger.BOTH,
+        }
+
+
+def test_camera_seeder_uses_the_locked_trigger_stages(db_session: Session) -> None:
+    seed_default_cameras(db_session)
+    db_session.expire_all()
+
+    triggers = {
+        camera.role: camera.trigger_stage
+        for camera in db_session.scalars(select(Camera)).all()
+    }
+
+    assert triggers[CameraRole.PLATE] is CameraTrigger.BOTH
+    assert triggers[CameraRole.LOAD] is CameraTrigger.BOTH
+    assert triggers[CameraRole.DO] is CameraTrigger.IN
+
+
+def test_camera_seeder_is_idempotent(db_session: Session) -> None:
+    first = seed_default_cameras(db_session)
+    second = seed_default_cameras(db_session)
+    third = seed_default_cameras(db_session)
+
+    assert (first, second, third) == (3, 0, 0)
+    assert _camera_count(db_session) == 3
+
+
+def test_camera_seeder_keeps_an_already_configured_role(db_session: Session) -> None:
+    existing = Camera(
+        code="CAM-PLAT-LAMA",
+        name="Kamera Nomor Polisi Lama",
+        role=CameraRole.PLATE,
+        source="rtsp://192.168.1.10:554/stream1",
+        is_enabled=True,
+    )
+    db_session.add(existing)
+    db_session.flush()
+
+    created = seed_default_cameras(db_session)
+    db_session.expire_all()
+
+    plates = db_session.scalars(
+        select(Camera).where(Camera.role == CameraRole.PLATE)
+    ).all()
+
+    assert created == 2
+    assert [camera.code for camera in plates] == ["CAM-PLAT-LAMA"]
+    assert plates[0].is_enabled is True
+    assert _camera_count(db_session) == 3

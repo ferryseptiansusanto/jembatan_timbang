@@ -29,11 +29,13 @@ Setiap modul wajib memiliki file `*_state.py`, `*_logic.py`, `*_view.py`, dan `*
 
 - `models/auth.py`: `User` (`id`, `username`, `full_name`, `password_hash`, `pin_hash`, `role`: `ADMIN`/`SUPERVISOR`/`OPERATOR`, `is_active`).
 - `models/master.py`:
-  - `ScaleConfig`: `com_port`, `baudrate`, `zero_band_kg`, `stability_tolerance_kg`, `loadcell_count`, `loadcell_capacity_kg`, `loadcell_error_percent`, `min_net_weight_kg`, `base_image_url`, `cctv_enabled`, `cctv_in_url`, `cctv_out_url`, `gate_enabled`, `gate_endpoint_url`, `rfid_anpr_enabled`, `rfid_anpr_endpoint`.
+  - `ScaleConfig`: `com_port`, `baudrate`, `zero_band_kg`, `stability_tolerance_kg`, `loadcell_count`, `loadcell_capacity_kg`, `loadcell_error_percent`, `min_net_weight_kg`, `base_image_url`, `cctv_enabled`, `gate_enabled`, `gate_endpoint_url`, `rfid_anpr_enabled`, `rfid_anpr_endpoint`. `cctv_enabled` hanyalah **saklar induk** plugin kamera; URL kamera tidak lagi disimpan di sini.
+  - `Camera`: `code` (unik, misal `CAM-SJ`), `name`, `role` (`PLATE`/`LOAD`/`DO`, unik), `trigger_stage` (`IN`/`OUT`/`BOTH`), `source` (URL HTTP snapshot / RTSP / `webcam:<index>`), `is_enabled`, `sort_order`, `capture_width`, `capture_height`, `jpeg_quality`, `rotation_degrees`, `flip_horizontal`, `flip_vertical`, `timeout_s`.
   - `VehicleType`: `name`, `min_tare_kg`, `max_tare_kg`.
   - `Vehicle`: `plate_number` (unik, kapital tanpa spasi/tanda baca), `vehicle_type_id`, `standard_tare_kg`, `default_partner_id`.
   - `Partner`: `code`, `name`, `partner_type` (`CUSTOMER`/`SUPPLIER`/`BOTH`), `address`.
   - `Material`: `code`, `name`, `unit`.
 - `models/transaction.py`:
-  - `WeighingTicket`: `ticket_no`, `plate_number`, `driver_name`, `partner_id`, `material_id`, `do_number`, `supplier_weight`, `weight_variance`, `do_photo_path`, `cctv_in_path`, `cctv_out_path`, `weight_1`, `time_1`, `weight_2`, `time_2`, `gross_weight`, `tare_weight`, `net_weight`, `flow_type` (`IN`/`OUT`/`ZERO_NET`), `status` (`OPEN`/`CLOSED`/`VOID`), `is_zero_net`, `is_manual_weight`, `operator_in_id`, `operator_out_id`, `override_by`, `void_reason`.
+  - `WeighingTicket`: `ticket_no`, `plate_number`, `driver_name`, `partner_id`, `material_id`, `do_number`, `supplier_weight`, `weight_variance`, `weight_1`, `time_1`, `weight_2`, `time_2`, `gross_weight`, `tare_weight`, `net_weight`, `flow_type` (`IN`/`OUT`/`ZERO_NET`), `status` (`OPEN`/`CLOSED`/`VOID`), `is_zero_net`, `is_manual_weight`, `operator_in_id`, `operator_out_id`, `override_by`, `void_reason`. Kolom path foto (`do_photo_path`, `cctv_in_path`, `cctv_out_path`) **sudah dihapus**.
+  - `TicketPhoto`: `ticket_id` (FK `CASCADE`), `stage` (`IN`/`OUT`), `role` (`PLATE`/`LOAD`/`DO`), `source` (`CAMERA`/`UPLOAD`), `camera_id` (FK `SET NULL`), `path` (relatif `BASE_IMAGE_URL`), `captured_at`, `created_by_id`. Unik per slot (`ticket_id`, `stage`, `role`, `source`); satu tiket normal memiliki **5 baris**: PLATE/IN, LOAD/IN, DO/IN, PLATE/OUT, LOAD/OUT.
   - `AuditLog`: `user_id`, `action`, `target_table`, `target_id`, `details`, `created_at`.

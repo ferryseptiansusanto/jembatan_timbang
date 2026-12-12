@@ -7,7 +7,9 @@ forwarded to the coordinator (``.cline/rules/02-architecture-mvvc.md``).
 
 from __future__ import annotations
 
+import base64
 import types
+from datetime import datetime
 from decimal import Decimal
 
 import flet as ft
@@ -20,6 +22,9 @@ from core.shell_state import (
     scale_status_label,
 )
 from modules.weighing.weighing_state import (
+    CAMERA_ROLE_DO,
+    CAMERA_ROLE_LOAD,
+    CAMERA_ROLE_PLATE,
     CHOICE_NONE_LABEL,
     EMPTY_VALUE_DISPLAY,
     FIELD_DO_NUMBER,
@@ -90,6 +95,12 @@ class RecordingCoordinator:
 
     def cancel_void(self) -> None:
         self.calls.append(("cancel_void",))
+
+    def refresh_camera_preview(self) -> None:
+        self.calls.append(("refresh_camera_preview",))
+
+    def set_camera_auto(self, enabled: bool) -> None:
+        self.calls.append(("set_camera_auto", enabled))
 
 
 def build_view() -> tuple[WeighingView, WeighingState, RecordingCoordinator]:
@@ -648,6 +659,228 @@ def test_view_module_does_not_depend_on_the_database_layer() -> None:
 
     assert "sqlalchemy" not in imported
     assert "FilePicker" not in vars(weighing_view)
+
+
+# -----------------------------------------------------------------------------
+# On screen CCTV preview (Task 5.4.2 + Task J.2 role based cameras)
+# -----------------------------------------------------------------------------
+PLATE_ROLE = CAMERA_ROLE_PLATE
+LOAD_ROLE = CAMERA_ROLE_LOAD
+DO_ROLE = CAMERA_ROLE_DO
+PREVIEW_MOMENT = datetime(2026, 12, 11, 9, 15, 30)
+
+
+def test_camera_card_is_hidden_without_a_cctv_plugin() -> None:
+    view, _state, _coordinator = build_view()
+
+    view.build_panel()
+
+    assert view.camera_card is not None
+    assert view.camera_card.visible is False
+    for role in weighing_view.CAMERA_ROLE_ORDER:
+        assert view.camera_tiles[role].visible is False
+        assert view.camera_images[role].visible is False
+        assert view.camera_placeholders[role].visible is True
+        assert (
+            view.camera_placeholders[role].value
+            == weighing_view.CAMERA_ROLE_UNAVAILABLE_TEXT
+        )
+        assert (
+            view.camera_summary_texts[role].value
+            == weighing_view.CAMERA_ROLE_UNAVAILABLE_TEXT
+        )
+
+
+def test_camera_card_paints_every_visible_role_frame() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+    state.set_camera_available(True)
+    state.set_camera_roles([PLATE_ROLE, LOAD_ROLE])
+    plate_frame = b"\xff\xd8\xff\xe0plate-frame"
+    load_frame = b"\x89PNG\r\n\x1a\nload-frame"
+
+    state.apply_camera_frame(PLATE_ROLE, plate_frame, PREVIEW_MOMENT)
+    state.apply_camera_frame(LOAD_ROLE, load_frame, PREVIEW_MOMENT)
+    view.refresh()
+
+    assert view.camera_card is not None
+    assert view.camera_card.visible is True
+    assert view.camera_tiles[PLATE_ROLE].visible is True
+    assert view.camera_tiles[LOAD_ROLE].visible is True
+    assert view.camera_tiles[DO_ROLE].visible is False
+    assert view.camera_images[PLATE_ROLE].src.endswith(
+        base64.b64encode(plate_frame).decode("ascii")
+    )
+    assert view.camera_images[PLATE_ROLE].src.startswith("data:image/jpeg;base64,")
+    assert view.camera_images[LOAD_ROLE].src.startswith("data:image/png;base64,")
+    assert view.camera_images[PLATE_ROLE].visible is True
+    assert view.camera_placeholders[PLATE_ROLE].visible is False
+    assert view.camera_summary_texts[PLATE_ROLE].value == (
+        state.camera_summary_for(PLATE_ROLE)
+    )
+    assert view.camera_summary_texts[PLATE_ROLE].visible is True
+    assert view.camera_summary_texts[DO_ROLE].value == (
+        weighing_view.CAMERA_ROLE_UNAVAILABLE_TEXT
+    )
+
+
+def test_camera_tile_placeholder_waits_for_the_first_frame() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+    state.set_camera_available(True)
+    state.set_camera_roles([DO_ROLE])
+
+    view.refresh()
+
+    assert view.camera_tiles[DO_ROLE].visible is True
+    assert view.camera_images[DO_ROLE].visible is False
+    assert view.camera_placeholders[DO_ROLE].visible is True
+    assert (
+        view.camera_placeholders[DO_ROLE].value
+        == weighing_view.CAMERA_ROLE_EMPTY_TEXT
+    )
+    assert view.camera_summary_texts[DO_ROLE].value == (
+        weighing_view.CAMERA_ROLE_EMPTY_TEXT
+    )
+
+
+def test_camera_source_is_encoded_once_per_frame() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+    state.set_camera_available(True)
+    state.set_camera_roles([PLATE_ROLE, LOAD_ROLE])
+    state.apply_camera_frame(PLATE_ROLE, b"\xff\xd8\xff\xe0plate", PREVIEW_MOMENT)
+    state.apply_camera_frame(LOAD_ROLE, b"\xff\xd8\xff\xe0load", PREVIEW_MOMENT)
+
+    view.refresh()
+    plate_source = view.camera_images[PLATE_ROLE].src
+    load_source = view.camera_images[LOAD_ROLE].src
+    view.refresh()
+
+    assert view.camera_images[PLATE_ROLE].src is plate_source
+    assert view.camera_images[LOAD_ROLE].src is load_source
+    assert plate_source != load_source
+
+
+def test_camera_tiles_use_gapless_playback() -> None:
+    view, _state, _coordinator = build_view()
+
+    view.build_panel()
+
+    for role in weighing_view.CAMERA_ROLE_ORDER:
+        assert view.camera_images[role].gapless_playback is True
+
+
+def test_camera_tile_swaps_the_source_when_a_new_frame_arrives() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+    state.set_camera_available(True)
+    state.set_camera_roles([PLATE_ROLE])
+    first_frame = b"\xff\xd8\xff\xe0first-frame"
+    second_frame = b"\xff\xd8\xff\xe0second-frame"
+    state.apply_camera_frame(PLATE_ROLE, first_frame, PREVIEW_MOMENT)
+
+    view.refresh()
+    first_source = view.camera_images[PLATE_ROLE].src
+    state.apply_camera_frame(PLATE_ROLE, second_frame, PREVIEW_MOMENT)
+    view.refresh()
+    second_source = view.camera_images[PLATE_ROLE].src
+
+    assert first_source.endswith(base64.b64encode(first_frame).decode("ascii"))
+    assert second_source.endswith(base64.b64encode(second_frame).decode("ascii"))
+    assert second_source != first_source
+
+
+def test_camera_tile_keeps_the_source_for_an_identical_frame() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+    state.set_camera_available(True)
+    state.set_camera_roles([PLATE_ROLE])
+    frame = b"\xff\xd8\xff\xe0same-frame"
+    state.apply_camera_frame(PLATE_ROLE, frame, PREVIEW_MOMENT)
+
+    view.refresh()
+    first_source = view.camera_images[PLATE_ROLE].src
+    view.refresh()
+
+    assert view.camera_images[PLATE_ROLE].src is first_source
+
+
+def test_camera_source_detects_png_and_bmp_frames() -> None:
+    view, _state, _coordinator = build_view()
+
+    assert view._guess_image_mime(b"\x89PNG\r\n") == "image/png"
+    assert view._guess_image_mime(b"BM1234") == "image/bmp"
+    assert view._guess_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
+    assert view._guess_image_mime(b"\xff\xd8\xff\xe0") == "image/jpeg"
+    assert view._camera_source(PLATE_ROLE, b"") == ""
+
+
+def test_camera_card_shows_the_soft_error_and_keeps_the_frame() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+    state.set_camera_available(True)
+    state.set_camera_roles([PLATE_ROLE, LOAD_ROLE])
+    payload = b"\xff\xd8\xff\xe0preview-frame"
+    state.apply_camera_frame(PLATE_ROLE, payload, PREVIEW_MOMENT)
+
+    state.set_camera_error(PLATE_ROLE, "Pratinjau kamera gagal diambil.")
+    view.refresh()
+
+    summary = view.camera_summary_texts[PLATE_ROLE]
+    assert summary.visible is True
+    assert summary.value == "Pratinjau kamera gagal diambil."
+    assert summary.color == theme.WARNING_COLOR
+    assert view.camera_images[PLATE_ROLE].visible is True
+    assert (
+        view.camera_summary_texts[LOAD_ROLE].value
+        == weighing_view.CAMERA_ROLE_EMPTY_TEXT
+    )
+    assert view.camera_summary_texts[LOAD_ROLE].color == theme.MUTED_TEXT_COLOR
+
+
+def test_camera_widgets_follow_the_busy_and_available_state() -> None:
+    view, state, _coordinator = build_view()
+    view.build_panel()
+
+    assert view.camera_button.disabled is True
+    assert view.camera_auto_switch.disabled is True
+
+    state.set_camera_available(True)
+    view.refresh()
+
+    assert view.camera_button.disabled is True
+    assert view.camera_auto_switch.disabled is False
+
+    state.set_camera_roles([PLATE_ROLE])
+    view.refresh()
+
+    assert view.camera_button.disabled is False
+
+    state.camera_busy = True
+    view.refresh()
+
+    assert view.camera_button.disabled is True
+
+    state.camera_busy = False
+    state.set_camera_auto(True)
+    view.refresh()
+
+    assert view.camera_auto_switch.value is True
+
+
+def test_camera_widgets_delegate_to_the_coordinator() -> None:
+    view, _state, coordinator = build_view()
+    view.build_panel()
+    view.camera_auto_switch.value = True
+
+    view.camera_button.on_click(None)
+    view.camera_auto_switch.on_change(None)
+
+    assert coordinator.calls == [
+        ("refresh_camera_preview",),
+        ("set_camera_auto", True),
+    ]
 
 
 

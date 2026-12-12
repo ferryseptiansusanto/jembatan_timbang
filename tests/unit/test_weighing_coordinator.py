@@ -1,4 +1,4 @@
-"""Unit tests for ``WeighingCoordinator`` (Task T3.2.1).
+﻿"""Unit tests for ``WeighingCoordinator`` (Task T3.2.1).
 
 ``RecordingPage`` runs the short tasks synchronously (so the whole
 event -> Logic -> state -> repaint cycle runs headless) but only records the long
@@ -18,8 +18,17 @@ import pytest
 
 from core import permissions, shell_state
 from core.app_coordinator import AppCoordinator
-from core.exceptions import DatabaseError
+from core.exceptions import DatabaseError, PluginError
+from hardware.plugins.camera_spec import (
+    CAMERA_ROLE_DO,
+    CAMERA_ROLE_LOAD,
+    CAMERA_ROLE_PLATE,
+    CAMERA_TRIGGER_BOTH,
+    CAMERA_TRIGGER_IN,
+    CameraSpec,
+)
 from modules.weighing.weighing_coordinator import (
+    CAMERA_PREVIEW_FAILED_MESSAGE,
     GATE_FAILED_MESSAGE,
     GATE_OPENED_MESSAGE,
     PHOTO_DIALOG_FAILED_MESSAGE,
@@ -35,11 +44,15 @@ from modules.weighing.weighing_coordinator import (
     WeighingCoordinator,
 )
 from modules.weighing.weighing_state import (
+    CAMERA_PREVIEW_MIN_INTERVAL_S,
     FIELD_PLATE_NUMBER,
     STAGE_IN,
     STAGE_LABELS,
     STAGE_OUT,
+    CloseRequest,
+    VoidRequest,
     WeighingState,
+    WeightPreview,
 )
 from tests.fakes import (
     STUB_SUPERVISOR_PIN,
@@ -1120,41 +1133,90 @@ def plugin_coordinator(
 
 
 class RejectingSnapshotLogic(StubWeighingLogic):
-    """Logic stub whose ``_mutate()`` rejects the CCTV snapshot path."""
+    """Logic stub whose ``_mutate()`` rejects the CCTV snapshot paths."""
 
-    def attach_cctv_snapshot(
+    def attach_snapshots(
         self,
         ticket_no: Any = None,
-        relative_path: Any = None,
+        paths: Any = None,
         *,
         stage: str = STAGE_IN,
-    ) -> str | None:
-        """Publish the red message of a rejected write and return ``None``."""
-        self.snapshot_calls.append((ticket_no, relative_path, stage))
+    ) -> dict[str, str]:
+        """Publish the red message of a rejected write and return ``{}``."""
+        self.snapshot_calls.append((ticket_no, dict(paths or {}), stage))
         self.state.error_message = "Tiket tidak ditemukan."
-        return None
+        return {}
 
 
-def snapshot_notice(stage: str, path: str) -> str:
-    """Return the expected soft notice of a stored snapshot."""
-    return SNAPSHOT_STORED_MESSAGE.format(stage=STAGE_LABELS[stage], path=path)
+def camera_spec(
+    role: str = CAMERA_ROLE_PLATE,
+    *,
+    code: str | None = None,
+    trigger_stage: str = CAMERA_TRIGGER_BOTH,
+    is_enabled: bool = True,
+    source: str | None = None,
+) -> CameraSpec:
+    """Return one usable camera spec of ``role`` for the plugin stub."""
+    return CameraSpec(
+        code=code or f"CAM-{role}",
+        role=role,
+        name=f"Kamera {role}",
+        source=source if source is not None else f"http://10.0.0.5/{role.lower()}.jpg",
+        trigger_stage=trigger_stage,
+        is_enabled=is_enabled,
+    )
+
+
+@pytest.fixture
+def station_cameras() -> tuple[CameraSpec, ...]:
+    """Three role based cameras: two on both stages, ``DO`` only on Timbang 1."""
+    return (
+        camera_spec(CAMERA_ROLE_PLATE),
+        camera_spec(CAMERA_ROLE_LOAD),
+        camera_spec(CAMERA_ROLE_DO, trigger_stage=CAMERA_TRIGGER_IN),
+    )
+
+
+def snapshot_notice(stage: str, roles: tuple[str, ...]) -> str:
+    """Return the expected soft notice of a stored snapshot batch."""
+    return SNAPSHOT_STORED_MESSAGE.format(
+        stage=STAGE_LABELS[stage],
+        roles=", ".join(sorted(roles)),
+    )
+
+
+def preview_requests(stage: str, roles: tuple[str, ...]) -> list[dict[str, str]]:
+    """Return the expected ``preview_frame`` calls of ``roles``."""
+    return [{"stage": stage, "role": role} for role in roles]
+
+
+@pytest.fixture
+def camera_coordinator(
+    plugin_coordinator: WeighingCoordinator,
+    stub_weighing_logic: StubWeighingLogic,
+    station_cameras: tuple[CameraSpec, ...],
+) -> WeighingCoordinator:
+    """Coordinator whose station runs the three role based cameras."""
+    stub_weighing_logic.plugin_config = {"cctv_enabled": True}
+    stub_weighing_logic.camera_specs = station_cameras
+    asyncio.run(plugin_coordinator.start_plugins())
+    return plugin_coordinator
 
 
 def test_start_plugins_applies_the_config_and_starts_the_devices(
     plugin_coordinator: WeighingCoordinator,
     stub_weighing_logic: StubWeighingLogic,
     stub_plugins: StubPluginManager,
+    station_cameras: tuple[CameraSpec, ...],
 ) -> None:
-    stub_weighing_logic.plugin_config = {
-        "cctv_enabled": True,
-        "cctv_in_url": "http://10.0.0.5/in.jpg",
-    }
+    stub_weighing_logic.plugin_config = {"cctv_enabled": True}
+    stub_weighing_logic.camera_specs = station_cameras
 
     asyncio.run(plugin_coordinator.start_plugins())
 
-    assert stub_plugins.configs == [
-        {"cctv_enabled": True, "cctv_in_url": "http://10.0.0.5/in.jpg"}
-    ]
+    assert stub_plugins.configs == [{"cctv_enabled": True}]
+    assert stub_plugins.cameras == [station_cameras]
+    assert stub_weighing_logic.camera_specs_calls == 1
     assert stub_plugins.started == 1
 
 
@@ -1282,17 +1344,67 @@ def test_save_stage_1_stores_the_snapshot_and_opens_the_gate(
         {"stage": STAGE_IN, "ticket_no": ticket_no, "plate_number": "B1234XY"}
     ]
     assert stub_weighing_logic.snapshot_calls == [
-        (ticket_no, stub_plugins.snapshot_path, STAGE_IN)
+        (ticket_no, {CAMERA_ROLE_PLATE: stub_plugins.snapshot_path}, STAGE_IN)
     ]
     assert stub_plugins.gates[0]["ticket_no"] == ticket_no
     assert plugin_coordinator.state.plugin_notice == " ".join(
         [
-            snapshot_notice(STAGE_IN, stub_plugins.snapshot_path),
+            snapshot_notice(STAGE_IN, (CAMERA_ROLE_PLATE,)),
             GATE_OPENED_MESSAGE,
         ]
     )
     assert plugin_coordinator.state.error_message == ""
     assert plugin_coordinator.state.success_message != ""
+
+
+def test_save_stage_1_attaches_one_snapshot_per_camera_role(
+    camera_coordinator: WeighingCoordinator,
+    stub_weighing_logic: StubWeighingLogic,
+    stub_plugins: StubPluginManager,
+) -> None:
+    stub_plugins.gate_skipped = True
+
+    asyncio.run(camera_coordinator.perform_save_stage())
+
+    ticket_no = stub_weighing_logic.ticket_no
+    expected = {
+        role: stub_plugins.snapshot_path
+        for role in (CAMERA_ROLE_PLATE, CAMERA_ROLE_LOAD, CAMERA_ROLE_DO)
+    }
+    assert stub_weighing_logic.snapshot_calls == [(ticket_no, expected, STAGE_IN)]
+    assert camera_coordinator.state.plugin_notice == snapshot_notice(
+        STAGE_IN,
+        (CAMERA_ROLE_PLATE, CAMERA_ROLE_LOAD, CAMERA_ROLE_DO),
+    )
+    assert camera_coordinator.state.error_message == ""
+
+
+def test_save_stage_2_skips_the_do_camera(
+    camera_coordinator: WeighingCoordinator,
+    app_coordinator: AppCoordinator,
+    stub_weighing_logic: StubWeighingLogic,
+    stub_plugins: StubPluginManager,
+) -> None:
+    sign_in(app_coordinator)
+    arm_stage_2(camera_coordinator, app_coordinator)
+    out_path = "2026/12/WB-20261208-0001_B1234XY_out.jpg"
+    stub_plugins.snapshot_path = out_path
+    stub_plugins.gate_skipped = True
+
+    asyncio.run(camera_coordinator.perform_close_stage())
+
+    ticket_no = stub_weighing_logic.ticket_no
+    assert stub_weighing_logic.snapshot_calls == [
+        (
+            ticket_no,
+            {CAMERA_ROLE_PLATE: out_path, CAMERA_ROLE_LOAD: out_path},
+            STAGE_OUT,
+        )
+    ]
+    assert camera_coordinator.state.plugin_notice == snapshot_notice(
+        STAGE_OUT,
+        (CAMERA_ROLE_PLATE, CAMERA_ROLE_LOAD),
+    )
 
 
 def test_save_stage_1_stays_silent_without_active_plugins(
@@ -1420,7 +1532,7 @@ def test_save_stage_2_snapshots_the_out_camera(
         {"stage": STAGE_OUT, "ticket_no": ticket_no, "plate_number": "B1234XY"}
     ]
     assert stub_weighing_logic.snapshot_calls == [
-        (ticket_no, out_path, STAGE_OUT)
+        (ticket_no, {CAMERA_ROLE_PLATE: out_path}, STAGE_OUT)
     ]
     assert stub_plugins.gates[0] == {
         "stage": STAGE_OUT,
@@ -1428,7 +1540,7 @@ def test_save_stage_2_snapshots_the_out_camera(
         "plate_number": "B1234XY",
     }
     assert plugin_coordinator.state.plugin_notice == " ".join(
-        [snapshot_notice(STAGE_OUT, out_path), GATE_OPENED_MESSAGE]
+        [snapshot_notice(STAGE_OUT, (CAMERA_ROLE_PLATE,)), GATE_OPENED_MESSAGE]
     )
     assert plugin_coordinator.state.error_message == ""
 
@@ -1492,4 +1604,446 @@ def test_save_stage_2_skips_the_plugins_without_a_ticket_number(
     assert stub_plugins.gates == []
     assert coordinator.state.success_message == "Tiket ditutup (CLOSED)."
     assert coordinator.state.error_message == ""
+
+
+# -----------------------------------------------------------------------------
+# On screen CCTV preview (Task 5.4.2, role based cameras in Task J.2)
+# -----------------------------------------------------------------------------
+def test_start_plugins_publishes_the_roles_of_the_active_stage(
+    camera_coordinator: WeighingCoordinator,
+    station_cameras: tuple[CameraSpec, ...],
+) -> None:
+    state = camera_coordinator.state
+
+    assert state.camera_available is True
+    assert camera_coordinator.camera_specs == station_cameras
+    assert state.camera_roles == (
+        CAMERA_ROLE_PLATE,
+        CAMERA_ROLE_LOAD,
+        CAMERA_ROLE_DO,
+    )
+    assert camera_coordinator.is_camera_running is False
+
+
+def test_start_plugins_hides_the_preview_without_cctv(
+    plugin_coordinator: WeighingCoordinator,
+    stub_weighing_logic: StubWeighingLogic,
+    station_cameras: tuple[CameraSpec, ...],
+) -> None:
+    stub_weighing_logic.plugin_config = {"cctv_enabled": False}
+    stub_weighing_logic.camera_specs = station_cameras
+
+    asyncio.run(plugin_coordinator.start_plugins())
+
+    assert plugin_coordinator.state.camera_available is False
+    assert plugin_coordinator.state.camera_roles == ()
+
+
+def test_start_plugins_hides_the_preview_without_a_usable_camera(
+    plugin_coordinator: WeighingCoordinator,
+    stub_weighing_logic: StubWeighingLogic,
+) -> None:
+    stub_weighing_logic.plugin_config = {"cctv_enabled": True}
+    stub_weighing_logic.camera_specs = (
+        camera_spec(CAMERA_ROLE_PLATE, is_enabled=False),
+        camera_spec(CAMERA_ROLE_LOAD, source=""),
+    )
+
+    asyncio.run(plugin_coordinator.start_plugins())
+
+    assert plugin_coordinator.state.camera_available is False
+    assert plugin_coordinator.state.camera_roles == ()
+
+
+def test_start_plugins_hides_the_preview_when_the_camera_table_is_unreadable(
+    plugin_coordinator: WeighingCoordinator,
+    stub_weighing_logic: StubWeighingLogic,
+    stub_plugins: StubPluginManager,
+) -> None:
+    stub_weighing_logic.plugin_config = {"cctv_enabled": True}
+    stub_weighing_logic.camera_specs_error = DatabaseError(
+        "Koneksi database terputus."
+    )
+
+    asyncio.run(plugin_coordinator.start_plugins())
+
+    assert stub_plugins.cameras == []
+    assert stub_plugins.started == 0
+    assert plugin_coordinator.camera_specs == ()
+    assert plugin_coordinator.state.camera_available is False
+    assert plugin_coordinator.state.error_message == ""
+
+
+def test_start_plugins_hides_the_preview_when_the_devices_fail(
+    plugin_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    stub_weighing_logic: StubWeighingLogic,
+    stub_plugins: StubPluginManager,
+    station_cameras: tuple[CameraSpec, ...],
+) -> None:
+    weighing_state.set_camera_available(True)
+    stub_weighing_logic.plugin_config = {"cctv_enabled": True}
+    stub_weighing_logic.camera_specs = station_cameras
+    stub_plugins.start_error = OSError("port serial sibuk")
+
+    asyncio.run(plugin_coordinator.start_plugins())
+
+    assert weighing_state.camera_available is False
+    assert weighing_state.camera_roles == ()
+    assert weighing_state.error_message == ""
+
+def test_sync_cameras_follows_the_active_stage(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    state = camera_coordinator.state
+
+    camera_coordinator.switch_stage(STAGE_OUT)
+
+    assert state.camera_stage == STAGE_OUT
+    assert state.camera_roles == (CAMERA_ROLE_PLATE, CAMERA_ROLE_LOAD)
+    assert stub_plugins.stage_queries[-1] == STAGE_OUT
+
+
+def test_sync_cameras_drops_the_frames_of_the_do_camera(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    state = camera_coordinator.state
+    asyncio.run(camera_coordinator.perform_camera_preview())
+    assert state.camera_frame_for(CAMERA_ROLE_DO) == stub_plugins.preview_bytes
+
+    camera_coordinator.switch_stage(STAGE_OUT)
+
+    assert state.has_camera_frame is False
+    assert state.camera_frame_for(CAMERA_ROLE_DO) == b""
+
+
+def test_sync_cameras_clears_the_roles_without_a_camera(
+    plugin_coordinator: WeighingCoordinator,
+) -> None:
+    plugin_coordinator.state.set_camera_roles((CAMERA_ROLE_PLATE,))
+
+    plugin_coordinator.sync_cameras()
+
+    assert plugin_coordinator.state.camera_roles == ()
+
+
+def test_perform_camera_preview_paints_every_visible_role(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    state = camera_coordinator.state
+
+    asyncio.run(camera_coordinator.perform_camera_preview())
+
+    assert stub_plugins.previews == preview_requests(STAGE_IN, state.camera_roles)
+    for role in state.camera_roles:
+        assert state.camera_frame_for(role) == stub_plugins.preview_bytes
+        assert state.camera_error_for(role) == ""
+        assert state.camera_status_for(role)
+        assert state.camera_summary_for(role) == state.camera_status_for(role)
+    assert state.camera_busy is False
+    assert state.error_message == ""
+
+
+def test_perform_camera_preview_uses_the_active_stage_cameras(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    camera_coordinator.switch_stage(STAGE_OUT)
+    state = camera_coordinator.state
+
+    asyncio.run(camera_coordinator.perform_camera_preview())
+
+    assert state.camera_stage == STAGE_OUT
+    assert stub_plugins.previews == preview_requests(
+        STAGE_OUT,
+        (CAMERA_ROLE_PLATE, CAMERA_ROLE_LOAD),
+    )
+    assert state.camera_frame_for(CAMERA_ROLE_DO) == b""
+
+
+def test_perform_camera_preview_keeps_a_failing_role_isolated(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    stub_plugins.preview_role_errors[CAMERA_ROLE_LOAD] = PluginError(
+        "Kamera muatan tidak dapat dihubungi."
+    )
+
+    asyncio.run(camera_coordinator.perform_camera_preview())
+
+    state = camera_coordinator.state
+    assert state.camera_error_for(CAMERA_ROLE_LOAD) == (
+        CAMERA_PREVIEW_FAILED_MESSAGE
+    )
+    assert state.camera_frame_for(CAMERA_ROLE_LOAD) == b""
+    assert state.camera_frame_for(CAMERA_ROLE_PLATE) == stub_plugins.preview_bytes
+    assert state.camera_frame_for(CAMERA_ROLE_DO) == stub_plugins.preview_bytes
+    assert state.error_message == ""
+    assert state.camera_busy is False
+
+
+def test_perform_camera_preview_masks_an_unexpected_failure(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    stub_plugins.preview_error = RuntimeError("driver kamera rusak")
+
+    asyncio.run(camera_coordinator.perform_camera_preview())
+
+    state = camera_coordinator.state
+    for role in state.camera_roles:
+        assert state.camera_error_for(role) == CAMERA_PREVIEW_FAILED_MESSAGE
+        assert state.camera_frame_for(role) == b""
+    assert state.error_message == ""
+
+
+def test_perform_camera_preview_is_ignored_without_a_camera(
+    plugin_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    asyncio.run(plugin_coordinator.perform_camera_preview())
+
+    assert stub_plugins.previews == []
+    assert plugin_coordinator.state.camera_roles == ()
+    assert plugin_coordinator.state.error_message == ""
+
+
+def test_perform_camera_preview_is_ignored_while_saving(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    camera_coordinator.state.is_busy = True
+
+    asyncio.run(camera_coordinator.perform_camera_preview())
+
+    assert stub_plugins.previews == []
+
+
+def test_perform_camera_preview_is_ignored_while_a_frame_is_in_flight(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    camera_coordinator.state.camera_busy = True
+
+    asyncio.run(camera_coordinator.perform_camera_preview())
+
+    assert stub_plugins.previews == []
+
+def test_set_camera_auto_starts_and_stops_the_loop(
+    camera_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    weighing_page: RecordingPage,
+    stub_plugins: StubPluginManager,
+) -> None:
+    camera_coordinator.set_camera_auto(True)
+
+    assert camera_coordinator.is_camera_running is True
+    assert weighing_state.camera_auto is True
+    assert weighing_page.tasks.count("_camera_loop") == 1
+    assert stub_plugins.previews == preview_requests(
+        STAGE_IN,
+        weighing_state.camera_roles,
+    )
+
+    camera_coordinator.set_camera_auto(False)
+
+    assert camera_coordinator.is_camera_running is False
+    assert weighing_state.camera_auto is False
+
+
+def test_set_camera_auto_without_a_camera_stays_idle(
+    plugin_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    weighing_page: RecordingPage,
+) -> None:
+    plugin_coordinator.set_camera_auto(True)
+
+    assert plugin_coordinator.is_camera_running is False
+    assert weighing_state.camera_auto is False
+    assert "_camera_loop" not in weighing_page.tasks
+
+
+def test_start_camera_sync_is_idempotent(
+    camera_coordinator: WeighingCoordinator,
+    weighing_page: RecordingPage,
+) -> None:
+    camera_coordinator.start_camera_sync()
+    camera_coordinator.start_camera_sync()
+
+    assert weighing_page.tasks.count("_camera_loop") == 1
+    assert camera_coordinator.is_camera_running is True
+
+
+def test_switch_stage_moves_the_preview_cameras(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+) -> None:
+    camera_coordinator.switch_stage(STAGE_OUT)
+
+    assert camera_coordinator.state.camera_stage == STAGE_OUT
+    assert stub_plugins.previews == []
+
+
+def test_switch_stage_refreshes_the_preview_when_auto_is_on(
+    camera_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    stub_plugins: StubPluginManager,
+) -> None:
+    weighing_state.set_camera_auto(True)
+
+    camera_coordinator.switch_stage(STAGE_OUT)
+
+    assert stub_plugins.previews == preview_requests(
+        STAGE_OUT,
+        (CAMERA_ROLE_PLATE, CAMERA_ROLE_LOAD),
+    )
+    assert weighing_state.camera_frame_for(CAMERA_ROLE_PLATE) == (
+        stub_plugins.preview_bytes
+    )
+
+def test_camera_loop_stops_when_the_window_is_closing(
+    camera_coordinator: WeighingCoordinator,
+    app_coordinator: AppCoordinator,
+) -> None:
+    app_coordinator.handle_close()
+    camera_coordinator.start_camera_sync()
+
+    asyncio.run(camera_coordinator._camera_loop())
+
+    assert camera_coordinator.is_camera_running is False
+
+
+def test_camera_loop_refreshes_the_frames_until_stopped(
+    camera_coordinator: WeighingCoordinator,
+    stub_plugins: StubPluginManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    passes: list[float] = []
+
+    async def stop_after_the_first_pass(delay: float) -> None:
+        passes.append(delay)
+        if len(passes) > 1:
+            camera_coordinator.stop_camera_sync()
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_the_first_pass)
+    camera_coordinator.start_camera_sync()
+
+    asyncio.run(camera_coordinator._camera_loop())
+
+    assert len(passes) == 2
+    assert stub_plugins.previews == preview_requests(
+        STAGE_IN,
+        camera_coordinator.state.camera_roles,
+    )
+    assert camera_coordinator.is_camera_running is False
+
+
+def test_camera_loop_skips_the_refresh_while_the_void_dialog_is_open(
+    camera_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    stub_plugins: StubPluginManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weighing_state.void_request = VoidRequest(
+        ticket_id=7,
+        ticket_no="WB-20261208-0002",
+        plate_number="B1234XY",
+    )
+    passes: list[float] = []
+
+    async def stop_after_the_first_pass(delay: float) -> None:
+        passes.append(delay)
+        if len(passes) > 1:
+            camera_coordinator.stop_camera_sync()
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_the_first_pass)
+    camera_coordinator.start_camera_sync()
+
+    asyncio.run(camera_coordinator._camera_loop())
+
+    assert len(passes) == 2
+    assert stub_plugins.previews == []
+
+
+def test_camera_loop_skips_the_refresh_while_the_tolerance_dialog_is_open(
+    camera_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    stub_plugins: StubPluginManager,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    weighing_state.begin_close_decision(
+        CloseRequest(
+            ticket_id=7,
+            ticket_no="WB-20261208-0002",
+            plate_number="B1234XY",
+            weight_2_kg=Decimal("1000.00"),
+            preview=WeightPreview(gross_kg=Decimal("1000.00")),
+            threshold=stub_threshold(),
+        )
+    )
+    passes: list[float] = []
+
+    async def stop_after_the_first_pass(delay: float) -> None:
+        passes.append(delay)
+        if len(passes) > 1:
+            camera_coordinator.stop_camera_sync()
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_the_first_pass)
+    camera_coordinator.start_camera_sync()
+
+    asyncio.run(camera_coordinator._camera_loop())
+
+    assert len(passes) == 2
+    assert stub_plugins.previews == []
+
+
+def test_camera_loop_reports_cancellation(
+    camera_coordinator: WeighingCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def cancel(_delay: float) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", cancel)
+    camera_coordinator.start_camera_sync()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(camera_coordinator._camera_loop())
+
+    assert camera_coordinator.is_camera_running is False
+
+
+def test_handle_close_stops_the_camera_loop(
+    camera_coordinator: WeighingCoordinator,
+    weighing_state: WeighingState,
+    stub_plugins: StubPluginManager,
+) -> None:
+    camera_coordinator.set_camera_auto(True)
+
+    camera_coordinator.handle_close()
+
+    assert camera_coordinator.is_camera_running is False
+    assert weighing_state.camera_auto is False
+    assert stub_plugins.stopped == 1
+
+
+def test_camera_interval_is_clamped_to_the_minimum(
+    app_coordinator: AppCoordinator,
+    weighing_state: WeighingState,
+    stub_weighing_logic: StubWeighingLogic,
+    stub_plugins: StubPluginManager,
+) -> None:
+    coordinator = WeighingCoordinator(
+        app_coordinator,
+        state=weighing_state,
+        logic=stub_weighing_logic,
+        plugins=stub_plugins,
+        live_interval_s=0,
+        camera_interval_s=0.01,
+    )
+
+    assert coordinator.camera_interval_s == CAMERA_PREVIEW_MIN_INTERVAL_S
 

@@ -50,7 +50,7 @@ Kerjakan Task T3.2.1 — Implementasi Transaksi Timbang 1 & 2, Surat Jalan (DO),
 
 ### Deskripsi
 Implementasikan modul penimbangan dengan pola MVVC lengkap:
-1. `weighing_state.py`: Dataclass state form input (termasuk `do_number`, `supplier_weight`, `do_photo_path`), live preview Bruto/Tara/Netto/Selisih DO, status stabilitas, dan flag dialog otorisasi.
+1. `weighing_state.py`: Dataclass state form input (termasuk `do_number`, `supplier_weight`, slot foto `ticket_photos`), live preview Bruto/Tara/Netto/Selisih DO, status stabilitas, dan flag dialog otorisasi.
 2. `weighing_logic.py`: Validasi anti double-open ticket, kalkulasi otomatis Gross/Tara/Netto, selisih Surat Jalan (`weight_variance`), arah arus (`IN`/`OUT`), serta penyimpanan foto surat jalan sebagai path URL relatif.
 3. `weighing_view.py` & `weighing_coordinator.py`: Antarmuka penimbangan, FilePicker foto surat jalan, serta dialog Zero-Net / Override PIN Supervisor.
 

@@ -46,10 +46,12 @@ __all__ = [
     "NO_DO_NUMBER_TEXT",
     "NO_DO_WEIGHT_TEXT",
     "PHOTO_KINDS",
-    "PHOTO_KIND_CCTV_IN",
-    "PHOTO_KIND_CCTV_OUT",
     "PHOTO_KIND_DO",
     "PHOTO_KIND_LABELS",
+    "PHOTO_KIND_LOAD_IN",
+    "PHOTO_KIND_LOAD_OUT",
+    "PHOTO_KIND_PLATE_IN",
+    "PHOTO_KIND_PLATE_OUT",
     "STATUS_CLOSED",
     "STATUS_LABELS",
     "STATUS_OPEN",
@@ -117,18 +119,27 @@ EXPORT_FORMAT_LABELS: Final[dict[str, str]] = {
 }
 
 # --- Photo preview kinds -----------------------------------------------------
+# One kind per ``weighing_ticket_photos`` slot (``role`` + ``stage``), plus the
+# Surat Jalan document (``DO``) that may come from the camera or the operator
+# (``20-1-app-blueprint.md``).
 PHOTO_KIND_DO: Final = "DO"
-PHOTO_KIND_CCTV_IN: Final = "CCTV_IN"
-PHOTO_KIND_CCTV_OUT: Final = "CCTV_OUT"
+PHOTO_KIND_PLATE_IN: Final = "PLATE_IN"
+PHOTO_KIND_PLATE_OUT: Final = "PLATE_OUT"
+PHOTO_KIND_LOAD_IN: Final = "LOAD_IN"
+PHOTO_KIND_LOAD_OUT: Final = "LOAD_OUT"
 PHOTO_KIND_LABELS: Final[dict[str, str]] = {
     PHOTO_KIND_DO: "Foto Surat Jalan",
-    PHOTO_KIND_CCTV_IN: "Snapshot CCTV Timbang 1",
-    PHOTO_KIND_CCTV_OUT: "Snapshot CCTV Timbang 2",
+    PHOTO_KIND_PLATE_IN: "Foto Nomor Polisi Timbang 1",
+    PHOTO_KIND_PLATE_OUT: "Foto Nomor Polisi Timbang 2",
+    PHOTO_KIND_LOAD_IN: "Foto Muatan Timbang 1",
+    PHOTO_KIND_LOAD_OUT: "Foto Muatan Timbang 2",
 }
 PHOTO_KINDS: Final[tuple[str, ...]] = (
     PHOTO_KIND_DO,
-    PHOTO_KIND_CCTV_IN,
-    PHOTO_KIND_CCTV_OUT,
+    PHOTO_KIND_PLATE_IN,
+    PHOTO_KIND_PLATE_OUT,
+    PHOTO_KIND_LOAD_IN,
+    PHOTO_KIND_LOAD_OUT,
 )
 
 # --- Markers ----------------------------------------------------------------
@@ -244,9 +255,7 @@ class TicketRow:
     is_manual_weight: bool = False
     is_zero_net: bool = False
     is_overridden: bool = False
-    do_photo_path: str = ""
-    cctv_in_path: str = ""
-    cctv_out_path: str = ""
+    photo_paths: dict[str, str] = field(default_factory=dict)
 
     @property
     def status_display(self) -> str:
@@ -348,25 +357,15 @@ class TicketRow:
     @property
     def has_do_photo(self) -> bool:
         """``True`` when a surat jalan photo path is stored."""
-        return bool(self.do_photo_path)
+        return self.has_photo(PHOTO_KIND_DO)
 
-    @property
-    def has_cctv_in(self) -> bool:
-        """``True`` when a Timbang 1 CCTV snapshot path is stored."""
-        return bool(self.cctv_in_path)
-
-    @property
-    def has_cctv_out(self) -> bool:
-        """``True`` when a Timbang 2 CCTV snapshot path is stored."""
-        return bool(self.cctv_out_path)
+    def has_photo(self, kind: str) -> bool:
+        """``True`` when the requested ``weighing_ticket_photos`` slot exists."""
+        return bool(self.photo_path(kind))
 
     def photo_path(self, kind: str) -> str:
         """Return the stored relative path of the requested photo kind."""
-        return {
-            PHOTO_KIND_DO: self.do_photo_path,
-            PHOTO_KIND_CCTV_IN: self.cctv_in_path,
-            PHOTO_KIND_CCTV_OUT: self.cctv_out_path,
-        }.get(kind, "")
+        return self.photo_paths.get(kind, "")
 
 
 @dataclass(frozen=True, slots=True)

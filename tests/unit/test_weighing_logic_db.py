@@ -1,4 +1,4 @@
-"""Database behaviour of ``WeighingLogic`` (Task T3.2.1).
+﻿"""Database behaviour of ``WeighingLogic`` (Task T3.2.1).
 
 An isolated in-memory SQLite database (``StaticPool`` plus ``PRAGMA
 foreign_keys=ON``) keeps the ``OPEN`` -> ``CLOSED`` cycle, the duplicate plate
@@ -41,6 +41,10 @@ from models.transaction import (
     MAX_VOID_REASON_LENGTH,
     AuditLog,
     FlowType,
+    PhotoRole,
+    PhotoSource,
+    PhotoStage,
+    TicketPhoto,
     TicketStatus,
     WeighingTicket,
 )
@@ -66,6 +70,7 @@ from modules.weighing.weighing_logic import (
     ERROR_SCALE_DISCONNECTED,
     ERROR_SNAPSHOT_PATH_REQUIRED,
     ERROR_SNAPSHOT_PATH_TOO_LONG,
+    ERROR_SNAPSHOT_ROLE,
     ERROR_SNAPSHOT_STAGE,
     ERROR_SNAPSHOT_TICKET_REQUIRED,
     ERROR_STATE_NOT_READY,
@@ -244,6 +249,25 @@ def only_ticket(session: Session) -> WeighingTicket:
     tickets = session.scalars(select(WeighingTicket)).all()
     assert len(tickets) == 1
     return tickets[0]
+
+
+def photo_rows(session: Session) -> list[TicketPhoto]:
+    """Return every ``weighing_ticket_photos`` row in insertion order."""
+    return list(session.scalars(select(TicketPhoto).order_by(TicketPhoto.id)))
+
+
+def photo_path(
+    session: Session,
+    role: PhotoRole,
+    stage: PhotoStage,
+    source: PhotoSource,
+) -> str | None:
+    """Return the stored path of one ``(role, stage, source)`` photo slot."""
+    for row in photo_rows(session):
+        if (row.role, row.stage, row.source) == (role, stage, source):
+            return row.path
+    return None
+
 
 
 def audit_actions(session: Session) -> list[str]:
@@ -453,9 +477,13 @@ def test_register_stage_1_stores_the_relative_photo_path(
 
     logic.register_stage_1()
 
-    assert only_ticket(session).do_photo_path == (
-        "2026/12/SJ-20261208-091500-B1234XY.jpg"
-    )
+    assert photo_path(
+        session,
+        PhotoRole.DO,
+        PhotoStage.IN,
+        PhotoSource.UPLOAD,
+    ) == ("2026/12/SJ-20261208-091500-B1234XY.jpg")
+    assert len(photo_rows(session)) == 1
 
 
 def test_register_stage_1_rejects_an_overlong_photo_path(
@@ -1361,8 +1389,6 @@ def test_read_plugin_config_reports_every_device_disabled(
     assert config["cctv_enabled"] is False
     assert config["gate_enabled"] is False
     assert config["rfid_anpr_enabled"] is False
-    assert config["cctv_in_url"] == ""
-    assert config["cctv_out_url"] == ""
     assert config["gate_endpoint_url"] == ""
     assert config["rfid_anpr_endpoint"] == ""
     assert config["base_image_url"] == "//server/foto"
@@ -1383,8 +1409,6 @@ def test_read_plugin_config_surfaces_the_enabled_devices(
     scale_config: ScaleConfig,
 ) -> None:
     scale_config.cctv_enabled = True
-    scale_config.cctv_in_url = "  http://10.0.0.5/in.jpg "
-    scale_config.cctv_out_url = "http://10.0.0.5/out.jpg"
     scale_config.gate_enabled = True
     scale_config.gate_endpoint_url = "http://10.0.0.9/gate"
     scale_config.rfid_anpr_enabled = True
@@ -1394,15 +1418,12 @@ def test_read_plugin_config_surfaces_the_enabled_devices(
     config = logic.read_plugin_config()
 
     assert config["cctv_enabled"] is True
-    assert config["cctv_in_url"] == "http://10.0.0.5/in.jpg"
-    assert config["cctv_out_url"] == "http://10.0.0.5/out.jpg"
     assert config["gate_enabled"] is True
     assert config["gate_endpoint_url"] == "http://10.0.0.9/gate"
     assert config["rfid_anpr_enabled"] is True
     assert config["rfid_anpr_endpoint"] == "http://10.0.0.9/anpr"
 
-
-def test_attach_cctv_snapshot_stores_the_relative_paths(
+def test_attach_snapshots_stores_one_row_per_camera_role(
     logic: WeighingLogic,
     state: WeighingState,
     session: Session,
@@ -1411,41 +1432,149 @@ def test_attach_cctv_snapshot_stores_the_relative_paths(
 ) -> None:
     ticket_no = open_ticket(logic, state, partner, material)
 
-    assert logic.attach_cctv_snapshot(ticket_no, "2026/12/in.jpg") == (
-        "2026/12/in.jpg"
-    )
-    ticket = only_ticket(session)
-    assert ticket.cctv_in_path == "2026/12/in.jpg"
-    assert ticket.cctv_out_path is None
-
-    stored = logic.attach_cctv_snapshot(
+    stored = logic.attach_snapshots(
         ticket_no,
-        " 2026/12/out.jpg ",
+        {
+            PhotoRole.PLATE: "  2026/12/in_plate.jpg ",
+            PhotoRole.LOAD: "2026/12/in_load.jpg",
+            PhotoRole.DO: "2026/12/in_do.jpg",
+        },
+    )
+
+    assert stored == {
+        PhotoRole.PLATE: "2026/12/in_plate.jpg",
+        PhotoRole.LOAD: "2026/12/in_load.jpg",
+        PhotoRole.DO: "2026/12/in_do.jpg",
+    }
+    assert len(photo_rows(session)) == 3
+    assert photo_path(
+        session,
+        PhotoRole.PLATE,
+        PhotoStage.IN,
+        PhotoSource.CAMERA,
+    ) == "2026/12/in_plate.jpg"
+    assert photo_path(
+        session,
+        PhotoRole.LOAD,
+        PhotoStage.IN,
+        PhotoSource.CAMERA,
+    ) == "2026/12/in_load.jpg"
+    assert photo_path(
+        session,
+        PhotoRole.DO,
+        PhotoStage.IN,
+        PhotoSource.CAMERA,
+    ) == "2026/12/in_do.jpg"
+
+
+def test_attach_snapshots_stores_the_out_stage_beside_the_in_stage(
+    logic: WeighingLogic,
+    state: WeighingState,
+    session: Session,
+    partner: Partner,
+    material: Material,
+) -> None:
+    ticket_no = open_ticket(logic, state, partner, material)
+    logic.attach_snapshots(ticket_no, {PhotoRole.PLATE: "2026/12/in.jpg"})
+
+    stored = logic.attach_snapshots(
+        ticket_no,
+        {
+            PhotoRole.PLATE: "2026/12/out.jpg",
+            PhotoRole.LOAD: "2026/12/out_load.jpg",
+        },
         stage=STAGE_OUT,
     )
 
-    assert stored == "2026/12/out.jpg"
-    assert ticket.cctv_out_path == "2026/12/out.jpg"
-    assert ticket.cctv_in_path == "2026/12/in.jpg"
+    assert stored == {
+        PhotoRole.PLATE: "2026/12/out.jpg",
+        PhotoRole.LOAD: "2026/12/out_load.jpg",
+    }
+    assert photo_path(
+        session,
+        PhotoRole.PLATE,
+        PhotoStage.IN,
+        PhotoSource.CAMERA,
+    ) == "2026/12/in.jpg"
+    assert photo_path(
+        session,
+        PhotoRole.PLATE,
+        PhotoStage.OUT,
+        PhotoSource.CAMERA,
+    ) == "2026/12/out.jpg"
+    assert len(photo_rows(session)) == 3
+def test_attach_snapshots_overwrites_the_slot_of_a_retaken_photo(
+    logic: WeighingLogic,
+    state: WeighingState,
+    session: Session,
+    partner: Partner,
+    material: Material,
+) -> None:
+    ticket_no = open_ticket(logic, state, partner, material)
+    logic.attach_snapshots(ticket_no, {PhotoRole.PLATE: "2026/12/first.jpg"})
+
+    logic.attach_snapshots(ticket_no, {PhotoRole.PLATE: "2026/12/second.jpg"})
+
+    assert len(photo_rows(session)) == 1
+    assert photo_path(
+        session,
+        PhotoRole.PLATE,
+        PhotoStage.IN,
+        PhotoSource.CAMERA,
+    ) == "2026/12/second.jpg"
 
 
-def test_attach_cctv_snapshot_rejects_an_unknown_ticket(
+def test_attach_snapshots_keeps_the_uploaded_do_photo(
+    logic: WeighingLogic,
+    state: WeighingState,
+    session: Session,
+    partner: Partner,
+    material: Material,
+) -> None:
+    prepare_stage_1_state(state, partner, material)
+    state.set_photo("2026/12/sj.jpg", "SJ.jpg")
+    ticket_no = logic.register_stage_1()
+
+    logic.attach_snapshots(
+        ticket_no or "",
+        {PhotoRole.DO: "2026/12/do_cam.jpg"},
+    )
+
+    assert photo_path(
+        session,
+        PhotoRole.DO,
+        PhotoStage.IN,
+        PhotoSource.UPLOAD,
+    ) == "2026/12/sj.jpg"
+    assert photo_path(
+        session,
+        PhotoRole.DO,
+        PhotoStage.IN,
+        PhotoSource.CAMERA,
+    ) == "2026/12/do_cam.jpg"
+
+
+def test_attach_snapshots_rejects_an_unknown_ticket(
     logic: WeighingLogic,
     state: WeighingState,
 ) -> None:
-    assert logic.attach_cctv_snapshot("WB-20261208-9999", "2026/12/a.jpg") is None
+    stored = logic.attach_snapshots(
+        "WB-20261208-9999",
+        {PhotoRole.PLATE: "2026/12/a.jpg"},
+    )
 
+    assert stored == {}
     assert state.error_message == ERROR_ROW_NOT_FOUND
 
 
-def test_attach_cctv_snapshot_rejects_a_blank_ticket_number(
+def test_attach_snapshots_rejects_a_blank_ticket_number(
     logic: WeighingLogic,
 ) -> None:
     with pytest.raises(ValueError, match=ERROR_SNAPSHOT_TICKET_REQUIRED):
-        logic.attach_cctv_snapshot("   ", "2026/12/a.jpg")
+        logic.attach_snapshots("   ", {PhotoRole.PLATE: "2026/12/a.jpg"})
 
 
-def test_attach_cctv_snapshot_rejects_an_unknown_stage(
+def test_attach_snapshots_rejects_an_unknown_stage(
     logic: WeighingLogic,
     state: WeighingState,
     partner: Partner,
@@ -1457,10 +1586,29 @@ def test_attach_cctv_snapshot_rejects_an_unknown_stage(
         ValueError,
         match=re.escape(ERROR_SNAPSHOT_STAGE.format(stage="UP")),
     ):
-        logic.attach_cctv_snapshot(ticket_no, "2026/12/a.jpg", stage="UP")
+        logic.attach_snapshots(
+            ticket_no,
+            {PhotoRole.PLATE: "2026/12/a.jpg"},
+            stage="UP",
+        )
 
 
-def test_attach_cctv_snapshot_rejects_a_blank_path(
+def test_attach_snapshots_rejects_an_unknown_role(
+    logic: WeighingLogic,
+    state: WeighingState,
+    partner: Partner,
+    material: Material,
+) -> None:
+    ticket_no = open_ticket(logic, state, partner, material)
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(ERROR_SNAPSHOT_ROLE.format(role="TOP")),
+    ):
+        logic.attach_snapshots(ticket_no, {"TOP": "2026/12/a.jpg"})
+
+
+def test_attach_snapshots_rejects_an_empty_batch(
     logic: WeighingLogic,
     state: WeighingState,
     partner: Partner,
@@ -1469,10 +1617,22 @@ def test_attach_cctv_snapshot_rejects_a_blank_path(
     ticket_no = open_ticket(logic, state, partner, material)
 
     with pytest.raises(ValueError, match=ERROR_SNAPSHOT_PATH_REQUIRED):
-        logic.attach_cctv_snapshot(ticket_no, "   ")
+        logic.attach_snapshots(ticket_no, {})
 
 
-def test_attach_cctv_snapshot_rejects_a_path_that_is_too_long(
+def test_attach_snapshots_rejects_a_blank_path(
+    logic: WeighingLogic,
+    state: WeighingState,
+    partner: Partner,
+    material: Material,
+) -> None:
+    ticket_no = open_ticket(logic, state, partner, material)
+
+    with pytest.raises(ValueError, match=ERROR_SNAPSHOT_PATH_REQUIRED):
+        logic.attach_snapshots(ticket_no, {PhotoRole.PLATE: "   "})
+
+
+def test_attach_snapshots_rejects_a_path_that_is_too_long(
     logic: WeighingLogic,
     state: WeighingState,
     session: Session,
@@ -1485,11 +1645,12 @@ def test_attach_cctv_snapshot_rejects_a_path_that_is_too_long(
     )
 
     with pytest.raises(ValueError, match=re.escape(too_long)):
-        logic.attach_cctv_snapshot(
+        logic.attach_snapshots(
             ticket_no,
-            "a" * (MAX_RELATIVE_PATH_LENGTH + 1),
+            {PhotoRole.PLATE: "a" * (MAX_RELATIVE_PATH_LENGTH + 1)},
         )
 
     assert state.error_message == ""
-    assert only_ticket(session).cctv_in_path is None
+    assert photo_rows(session) == []
+
 

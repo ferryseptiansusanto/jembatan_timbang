@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -188,6 +189,32 @@ def test_config_defaults_to_simulator_without_a_com_port(
     assert config.serial_label == "simulator"
 
 
+def test_config_defaults_to_8n1_without_flow_control() -> None:
+    config = ScaleReaderConfig()
+
+    assert config.data_bits == 8
+    assert config.parity == "N"
+    assert config.stop_bits == "1"
+    assert config.flow_control == "NONE"
+    assert config.frame_label == "8-N-1"
+
+
+def test_config_reads_the_env_frame_parameters() -> None:
+    settings = Settings(
+        _env_file=None,
+        scale_com_port="COM5",
+        scale_data_bits=7,
+        scale_parity="e",
+        scale_stop_bits="2",
+        scale_flow_control="rtscts",
+    )
+
+    config = ScaleReaderConfig.from_settings(settings)
+
+    assert config.frame_label == "7-E-2"
+    assert config.flow_control == "RTSCTS"
+
+
 def test_config_uses_serial_when_a_com_port_is_configured() -> None:
     settings = Settings(_env_file=None, scale_com_port=" COM5 ", scale_baudrate=4800)
 
@@ -205,12 +232,188 @@ def test_config_simulator_flag_overrides_the_com_port() -> None:
     assert ScaleReaderConfig.from_settings(settings).mode == MODE_SIMULATOR
 
 
+def test_from_scale_config_prefers_the_stored_com_port() -> None:
+    stored = SimpleNamespace(com_port=" COM7 ", baudrate=19200)
+    settings = Settings(
+        _env_file=None, scale_com_port="COM5", scale_baudrate=4800
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.mode == MODE_SERIAL
+    assert config.com_port == "COM7"
+    assert config.baudrate == 19200
+    assert config.serial_label == "COM7@19200"
+
+
+def test_from_scale_config_falls_back_to_env_when_the_row_is_empty() -> None:
+    stored = SimpleNamespace(com_port="", baudrate=0)
+    settings = Settings(
+        _env_file=None, scale_com_port="COM5", scale_baudrate=4800
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.com_port == "COM5"
+    assert config.baudrate == 4800
+    assert config.mode == MODE_SERIAL
+
+
+def test_from_scale_config_without_a_row_starts_the_simulator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for variable in ("SCALE_COM_PORT", "SCALE_BAUDRATE", "SCALE_SIMULATOR"):
+        monkeypatch.delenv(variable, raising=False)
+
+    config = ScaleReaderConfig.from_scale_config(None, Settings(_env_file=None))
+
+    assert config.mode == MODE_SIMULATOR
+    assert config.com_port == ""
+
+
+def test_from_scale_config_keeps_the_env_simulator_flag() -> None:
+    stored = SimpleNamespace(com_port="COM7", baudrate=19200)
+    settings = Settings(_env_file=None, scale_simulator=True)
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.mode == MODE_SIMULATOR
+    assert config.com_port == "COM7"
+
+
+def test_from_scale_config_ignores_an_unusable_baudrate() -> None:
+    stored = SimpleNamespace(com_port="COM7", baudrate="salah")
+    settings = Settings(_env_file=None, scale_baudrate=4800)
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.baudrate == 4800
+    assert config.mode == MODE_SERIAL
+
+
+def test_from_scale_config_treats_empty_columns_as_missing() -> None:
+    stored = SimpleNamespace(com_port=None, baudrate=None)
+    settings = Settings(
+        _env_file=None, scale_com_port="COM5", scale_baudrate=4800
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.com_port == "COM5"
+    assert config.baudrate == 4800
+
+
+def test_from_scale_config_prefers_the_stored_frame_parameters() -> None:
+    stored = SimpleNamespace(
+        com_port="COM7",
+        baudrate=19200,
+        data_bits=7,
+        parity="E",
+        stop_bits="1",
+        flow_control="NONE",
+    )
+    settings = Settings(
+        _env_file=None,
+        scale_com_port="COM5",
+        scale_baudrate=4800,
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.frame_label == "7-E-1"
+    assert config.flow_control == "NONE"
+
+
+def test_from_scale_config_falls_back_to_the_env_frame() -> None:
+    stored = SimpleNamespace(
+        com_port="",
+        baudrate=0,
+        data_bits=0,
+        parity="",
+        stop_bits="",
+        flow_control="",
+    )
+    settings = Settings(
+        _env_file=None,
+        scale_com_port="COM5",
+        scale_baudrate=4800,
+        scale_data_bits=7,
+        scale_parity="E",
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.frame_label == "7-E-1"
+    assert config.mode == MODE_SERIAL
+
+
+def test_from_scale_config_sanitises_an_unknown_frame() -> None:
+    """A bad row must never block the start-up; it degrades to 8-N-1."""
+    stored = SimpleNamespace(
+        com_port="COM7",
+        baudrate=19200,
+        data_bits=9,
+        parity="X",
+        stop_bits="3",
+        flow_control="HARDWARE",
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, Settings(_env_file=None))
+
+    assert config.frame_label == "8-N-1"
+    assert config.flow_control == "NONE"
+    assert config.mode == MODE_SERIAL
+
+
+def test_from_scale_config_replaces_1_5_stop_bits_without_five_data_bits() -> None:
+    stored = SimpleNamespace(
+        com_port="COM7",
+        baudrate=19200,
+        data_bits=7,
+        parity="N",
+        stop_bits="1.5",
+        flow_control="NONE",
+    )
+
+    config = ScaleReaderConfig.from_scale_config(stored, Settings(_env_file=None))
+
+    assert config.data_bits == 7
+    assert config.stop_bits == "1"
+
+
+@pytest.mark.parametrize(
+    ("stored_value", "env_value", "expected"),
+    [("tujuh", 0, 8), ("tujuh", 7, 7), (0, 7, 7)],
+)
+def test_from_scale_config_treats_unusable_data_bits_as_missing(
+    stored_value: object,
+    env_value: int,
+    expected: int,
+) -> None:
+    stored = SimpleNamespace(
+        com_port="COM7",
+        baudrate=19200,
+        data_bits=stored_value,
+    )
+    settings = Settings(_env_file=None, scale_data_bits=env_value)
+
+    config = ScaleReaderConfig.from_scale_config(stored, settings)
+
+    assert config.data_bits == expected
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
         {"mode": "ETHERNET"},
         {"mode": MODE_SERIAL, "com_port": "  "},
         {"baudrate": 0},
+        {"data_bits": 4},
+        {"data_bits": 9},
+        {"parity": "X"},
+        {"stop_bits": "3"},
+        {"stop_bits": "1.5", "data_bits": 7},
+        {"flow_control": "HARDWARE"},
         {"read_timeout_s": 0},
         {"poll_interval_s": 0},
         {"reconnect_interval_s": -1},
@@ -313,12 +516,58 @@ def test_serial_reader_opens_the_port_with_the_configured_parameters() -> None:
             "bytesize": 8,
             "parity": "N",
             "stopbits": 1,
+            "xonxoff": False,
+            "rtscts": False,
+            "dsrdtr": False,
             "timeout": serial_reader.DEFAULT_READ_TIMEOUT_S,
             "write_timeout": serial_reader.DEFAULT_READ_TIMEOUT_S,
         }
     ]
     assert factory.last_port is not None
     assert factory.last_port.reset_calls == 1
+
+
+def test_serial_reader_opens_the_port_with_a_7e1_frame() -> None:
+    """Legacy indicators need 7 data bits and even parity (7-E-1)."""
+    factory = FakeSerialFactory(["ST,GS,+0000500kg"])
+    reader = _serial_reader(
+        factory,
+        data_bits=7,
+        parity="E",
+        flow_control="RTSCTS",
+    )
+
+    reading = reader.read_once()
+
+    assert reading.weight_kg == Decimal("500.00")
+    opened = factory.open_calls[0]
+    assert opened["bytesize"] == 7
+    assert opened["parity"] == "E"
+    assert opened["stopbits"] == 1
+    assert opened["rtscts"] is True
+    assert opened["xonxoff"] is False
+    assert opened["dsrdtr"] is False
+
+
+def test_serial_reader_maps_1_5_stop_bits_to_pyserial() -> None:
+    factory = FakeSerialFactory(["ST,GS,+0000500kg"])
+    reader = _serial_reader(factory, data_bits=5, stop_bits="1.5")
+
+    reader.read_once()
+
+    opened = factory.open_calls[0]
+    assert opened["bytesize"] == 5
+    assert opened["stopbits"] == 1.5
+
+
+def test_serial_reader_maps_xonxoff_and_dsrdtr() -> None:
+    factory = FakeSerialFactory(["ST,GS,+0000500kg"])
+    reader = _serial_reader(factory, flow_control="XONXOFF")
+
+    reader.read_once()
+
+    assert factory.open_calls[0]["xonxoff"] is True
+    assert factory.open_calls[0]["rtscts"] is False
 
 
 def test_serial_reader_parses_consecutive_frames(

@@ -32,8 +32,9 @@ from modules.history.history_state import (
     EXPORT_XLSX,
     GROUP_MATERIAL,
     GROUP_PARTNER,
-    PHOTO_KIND_CCTV_OUT,
     PHOTO_KIND_DO,
+    PHOTO_KIND_LOAD_OUT,
+    PHOTO_KIND_PLATE_IN,
     STATUS_CLOSED,
     TAB_HISTORY,
     TAB_RECAP,
@@ -70,8 +71,10 @@ def sample_ticket_row(ticket_id: int = 11) -> TicketRow:
         net_kg=Decimal("10200.00"),
         supplier_weight_kg=Decimal("10000.00"),
         weight_variance_kg=Decimal("200.00"),
-        do_photo_path="2026/12/WB-20261207-0001_sj.jpg",
-        cctv_in_path="2026/12/WB-20261207-0001_in.jpg",
+        photo_paths={
+            PHOTO_KIND_DO: "2026/12/WB-20261207-0001_DO_in.jpg",
+            PHOTO_KIND_PLATE_IN: "2026/12/WB-20261207-0001_PLATE_in.jpg",
+        },
     )
 
 
@@ -638,9 +641,9 @@ def test_preview_photo_resolves_the_requested_kind(
     coordinator: HistoryCoordinator,
     stub_logic: StubHistoryLogic,
 ) -> None:
-    coordinator.preview_photo(PHOTO_KIND_CCTV_OUT)
+    coordinator.preview_photo(PHOTO_KIND_LOAD_OUT)
 
-    assert stub_logic.preview_calls == [PHOTO_KIND_CCTV_OUT]
+    assert stub_logic.preview_calls == [PHOTO_KIND_LOAD_OUT]
     assert coordinator.state.is_busy is False
 
 

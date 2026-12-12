@@ -25,18 +25,30 @@ from modules.settings import settings_coordinator as coordinator_module
 from modules.settings.settings_coordinator import (
     BACKUP_FAILED_MESSAGE,
     BACKUP_SUCCESS_TITLE,
+    CAMERA_DELETE_FAILED_MESSAGE,
+    CAMERA_LOAD_FAILED_MESSAGE,
+    CAMERA_SAVE_FAILED_MESSAGE,
+    CAMERA_TEST_FAILED_MESSAGE,
     LOAD_FAILED_MESSAGE,
     NOT_LOGGED_IN_TITLE,
     PASSWORD_FAILED_MESSAGE,
     PASSWORD_SUCCESS_TITLE,
+    RESTART_FAILED_MESSAGE,
     SAVE_FAILED_MESSAGE,
     SettingsCoordinator,
 )
+from modules.settings.settings_logic import ScaleConnection
 from modules.settings.settings_state import (
+    CAMERA_ROLE_LOAD,
+    CAMERA_ROLE_PLATE,
+    CAMERA_TRIGGER_BOTH,
+    FIELD_CAMERA_CODE,
+    FIELD_CAMERA_ENABLED,
     FIELD_COM_PORT,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
+    CameraRow,
     SettingsState,
 )
 from tests.fakes import StubSettingsLogic
@@ -412,4 +424,526 @@ def test_module_runs_the_blocking_logic_off_the_ui_thread() -> None:
     assert "asyncio.to_thread" in source
 
 
+
+# ---------------------------------------------------------------------------
+# Port COM / Baudrate: bootstrap and live reload (no app restart)
+# ---------------------------------------------------------------------------
+def record_scale_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+    coordinator: SettingsCoordinator,
+    *,
+    error: Exception | None = None,
+) -> list[Any]:
+    """Replace ``AppCoordinator.apply_scale_config`` with a recorder."""
+    restarted: list[Any] = []
+
+    async def fake_apply(stored: Any = None) -> Any:
+        if error is not None:
+            raise error
+        restarted.append(stored)
+        return stored
+
+    monkeypatch.setattr(coordinator.app, "apply_scale_config", fake_apply)
+    return restarted
+
+
+def test_save_settings_reloads_the_indicator_reader(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = ScaleConnection(com_port="COM4", baudrate=19200)
+    stub_settings_logic.connection_result = connection
+    restarted = record_scale_restarts(monkeypatch, settings_coordinator)
+    _sign_in(settings_coordinator, user_id=5)
+
+    settings_coordinator.save_settings()
+
+    assert restarted == [connection]
+    assert stub_settings_logic.connection_calls == 1
+    assert settings_state.is_saving is False
+    assert settings_state.success_message
+
+
+def test_save_settings_does_not_reload_when_the_save_fails(
+    settings_coordinator: SettingsCoordinator,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.save_result = False
+    restarted = record_scale_restarts(monkeypatch, settings_coordinator)
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.save_settings()
+
+    assert restarted == []
+    assert stub_settings_logic.connection_calls == 0
+
+
+def test_save_settings_reports_a_reader_reload_failure(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_result = ScaleConnection("COM4", 19200)
+    record_scale_restarts(
+        monkeypatch,
+        settings_coordinator,
+        error=ValueError("Port COM tidak tersedia."),
+    )
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.save_settings()
+
+    assert settings_state.error_message == RESTART_FAILED_MESSAGE
+    assert settings_state.is_saving is False
+
+
+def test_save_settings_reports_an_unreadable_stored_port(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_error = DatabaseError("Koneksi terputus.")
+    restarted = record_scale_restarts(monkeypatch, settings_coordinator)
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.save_settings()
+
+    assert restarted == []
+    assert settings_state.error_message == "Koneksi terputus."
+
+
+def test_bootstrap_scale_reader_starts_the_reader_from_the_database(
+    settings_coordinator: SettingsCoordinator,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = ScaleConnection(com_port="COM6", baudrate=9600)
+    stub_settings_logic.connection_result = connection
+    started: list[Any] = []
+    monkeypatch.setattr(
+        settings_coordinator.app,
+        "restart_scale_reader",
+        lambda stored=None: started.append(stored),
+    )
+
+    settings_coordinator.bootstrap_scale_reader()
+
+    assert started == [connection]
+    assert stub_settings_logic.connection_calls == 1
+
+
+def test_bootstrap_scale_reader_falls_back_to_env_on_a_database_error(
+    settings_coordinator: SettingsCoordinator,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_error = DatabaseError("Server mati.")
+    started: list[Any] = []
+    monkeypatch.setattr(
+        settings_coordinator.app,
+        "restart_scale_reader",
+        lambda stored=None: started.append(stored),
+    )
+
+    settings_coordinator.bootstrap_scale_reader()
+
+    assert started == [None]
+
+
+def test_bootstrap_scale_reader_falls_back_when_the_stored_port_is_invalid(
+    settings_coordinator: SettingsCoordinator,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_result = ScaleConnection("COM6", -1)
+    started: list[Any] = []
+
+    def fake_restart(stored: Any = None) -> None:
+        if stored is not None:
+            raise ValueError("Baudrate harus lebih besar dari nol.")
+        started.append(stored)
+
+    monkeypatch.setattr(
+        settings_coordinator.app, "restart_scale_reader", fake_restart
+    )
+
+    settings_coordinator.bootstrap_scale_reader()
+
+    assert started == [None]
+
+
+
+
+def test_save_settings_translates_an_unexpected_reader_reload_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_result = ScaleConnection("COM4", 19200)
+    record_scale_restarts(
+        monkeypatch, settings_coordinator, error=RuntimeError("boom")
+    )
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.save_settings()
+
+    assert settings_state.error_message == RESTART_FAILED_MESSAGE
+
+
+def test_save_settings_translates_an_unexpected_connection_read_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_error = RuntimeError("boom")
+    restarted = record_scale_restarts(monkeypatch, settings_coordinator)
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.save_settings()
+
+    assert restarted == []
+    assert settings_state.error_message == RESTART_FAILED_MESSAGE
+
+
+def test_bootstrap_scale_reader_translates_an_unexpected_database_error(
+    settings_coordinator: SettingsCoordinator,
+    stub_settings_logic: StubSettingsLogic,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stub_settings_logic.connection_error = RuntimeError("boom")
+    started: list[Any] = []
+    monkeypatch.setattr(
+        settings_coordinator.app,
+        "restart_scale_reader",
+        lambda stored=None: started.append(stored),
+    )
+
+    settings_coordinator.bootstrap_scale_reader()
+
+    assert started == [None]
+
+
+# ---------------------------------------------------------------------------
+# Role based camera editor (Task 5.5.2)
+# ---------------------------------------------------------------------------
+def _camera_row(
+    camera_id: int = 1,
+    *,
+    code: str = "CAM-PLAT",
+    role: str = CAMERA_ROLE_PLATE,
+    source: str = "webcam:0",
+    is_enabled: bool = True,
+) -> CameraRow:
+    """Detached ``cameras`` row shared by the coordinator cases."""
+    return CameraRow(
+        id=camera_id,
+        code=code,
+        name=f"Kamera {code}",
+        role=role,
+        trigger=CAMERA_TRIGGER_BOTH,
+        source=source,
+        is_enabled=is_enabled,
+    )
+
+
+def test_open_settings_loads_the_camera_list_as_well(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+    fake_page: Any,
+) -> None:
+    stub_settings_logic.cameras = [_camera_row(), _camera_row(2, code="CAM-SJ")]
+    settings_coordinator.start()
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.app.open_menu(permissions.MENU_SETTINGS)
+
+    assert settings_state.camera_count == 2
+    assert stub_settings_logic.camera_load_calls == 1
+    assert settings_state.camera_title == "Kamera Baru"
+    assert fake_page.updates > 0
+
+
+def test_load_cameras_reports_a_database_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.camera_load_error = DatabaseError("Server putus.")
+
+    settings_coordinator.load_cameras()
+
+    assert settings_state.error_message == "Server putus."
+    assert settings_state.is_camera_busy is False
+
+
+def test_load_cameras_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.camera_load_error = RuntimeError("boom")
+
+    settings_coordinator.load_cameras()
+
+    assert settings_state.error_message == CAMERA_LOAD_FAILED_MESSAGE
+
+
+def test_select_camera_opens_the_row_in_the_editor(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.cameras = [_camera_row()]
+    settings_coordinator.load_cameras()
+
+    settings_coordinator.select_camera(1)
+
+    assert settings_state.selected_camera_id == 1
+    assert settings_state.camera_code == "CAM-PLAT"
+    assert settings_state.camera_title == "Ubah CAM-PLAT"
+
+
+def test_select_camera_ignores_an_unknown_row(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.cameras = [_camera_row()]
+    settings_coordinator.load_cameras()
+
+    settings_coordinator.select_camera(99)
+
+    assert settings_state.selected_camera_id is None
+    assert settings_state.camera_code == ""
+
+
+def test_select_camera_is_ignored_while_busy(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.cameras = [_camera_row()]
+    settings_coordinator.load_cameras()
+    settings_state.is_camera_busy = True
+
+    settings_coordinator.select_camera(1)
+
+    assert settings_state.selected_camera_id is None
+
+
+def test_new_camera_resets_the_editor(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.cameras = [_camera_row()]
+    settings_coordinator.load_cameras()
+    settings_coordinator.select_camera(1)
+
+    settings_coordinator.new_camera()
+
+    assert settings_state.selected_camera_id is None
+    assert settings_state.camera_code == ""
+    assert settings_state.camera_role == CAMERA_ROLE_LOAD
+
+
+def test_update_camera_input_and_flag_store_the_form(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+) -> None:
+    settings_coordinator.update_camera_input(FIELD_CAMERA_CODE, "CAM-DO")
+    settings_coordinator.update_camera_flag(FIELD_CAMERA_ENABLED, True)
+
+    assert settings_state.camera_code == "CAM-DO"
+    assert settings_state.camera_enabled is True
+
+    settings_coordinator.update_camera_input("resolution", "1920x1080")
+    settings_coordinator.update_camera_flag("autofocus", True)
+
+    assert settings_state.camera_code == "CAM-DO"
+    assert settings_state.camera_enabled is True
+
+
+def test_save_camera_passes_the_signed_in_user_and_reloads(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    _sign_in(settings_coordinator, user_id=21)
+    stub_settings_logic.cameras = [_camera_row()]
+
+    settings_coordinator.save_camera()
+
+    assert stub_settings_logic.save_camera_calls == [21]
+    assert stub_settings_logic.camera_load_calls == 1
+    assert settings_state.is_camera_busy is False
+    assert settings_state.success_message
+    assert settings_state.error_message == ""
+
+
+def test_save_camera_keeps_the_logic_rejection_message(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.save_camera_result = False
+
+    settings_coordinator.save_camera()
+
+    assert settings_state.error_message == "Kode kamera CAM-PLAT sudah dipakai."
+    assert stub_settings_logic.camera_load_calls == 0
+    assert settings_state.is_camera_busy is False
+
+
+def test_save_camera_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.save_camera_error = RuntimeError("boom")
+
+    settings_coordinator.save_camera()
+
+    assert settings_state.error_message == CAMERA_SAVE_FAILED_MESSAGE
+    assert settings_state.is_camera_busy is False
+
+
+def test_save_camera_is_ignored_while_busy(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    settings_state.is_camera_busy = True
+
+    settings_coordinator.save_camera()
+
+    assert stub_settings_logic.save_camera_calls == []
+
+
+def test_delete_camera_passes_the_signed_in_user_and_reloads(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    _sign_in(settings_coordinator, user_id=4)
+    stub_settings_logic.cameras = [_camera_row()]
+    settings_coordinator.load_cameras()
+    settings_coordinator.select_camera(1)
+
+    settings_coordinator.delete_camera()
+
+    assert stub_settings_logic.delete_camera_calls == [4]
+    assert settings_state.is_camera_busy is False
+    assert settings_state.success_message
+
+
+def test_delete_camera_reports_a_database_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.delete_camera_error = DatabaseError("Kamera dipakai.")
+
+    settings_coordinator.delete_camera()
+
+    assert settings_state.error_message == "Kamera dipakai."
+    assert settings_state.is_camera_busy is False
+
+
+def test_delete_camera_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.delete_camera_error = RuntimeError("boom")
+
+    settings_coordinator.delete_camera()
+
+    assert settings_state.error_message == CAMERA_DELETE_FAILED_MESSAGE
+
+
+def test_delete_camera_is_ignored_while_busy(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    settings_state.is_camera_busy = True
+
+    settings_coordinator.delete_camera()
+
+    assert stub_settings_logic.delete_camera_calls == []
+
+
+def test_test_camera_connection_publishes_the_result(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    settings_coordinator.update_camera_input(FIELD_CAMERA_CODE, "CAM-PLAT")
+    settings_coordinator.update_camera_input("source", "webcam:0")
+
+    settings_coordinator.test_camera_connection()
+
+    assert stub_settings_logic.test_camera_calls == 1
+    assert settings_state.camera_test_ok is True
+    assert settings_state.camera_test_message
+    assert settings_state.is_camera_busy is False
+
+
+def test_test_camera_connection_reports_a_failed_grab(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.test_camera_result = False
+
+    settings_coordinator.test_camera_connection()
+
+    assert settings_state.camera_test_ok is False
+    assert settings_state.camera_test_message
+
+
+def test_test_camera_connection_reports_a_plugin_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.test_camera_error = DatabaseError("Kamera mati.")
+
+    settings_coordinator.test_camera_connection()
+
+    assert settings_state.error_message == "Kamera mati."
+    assert settings_state.is_camera_busy is False
+
+
+def test_test_camera_connection_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.test_camera_error = RuntimeError("boom")
+
+    settings_coordinator.test_camera_connection()
+
+    assert settings_state.error_message == CAMERA_TEST_FAILED_MESSAGE
+
+
+def test_test_camera_connection_is_ignored_while_busy(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    settings_state.is_camera_busy = True
+
+    settings_coordinator.test_camera_connection()
+
+    assert stub_settings_logic.test_camera_calls == 0
 

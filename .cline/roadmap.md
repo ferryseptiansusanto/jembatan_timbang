@@ -393,3 +393,360 @@ Setiap modul fitur (`auth`, `dashboard`, `master_data`, `weighing`, `history`, `
   memvalidasi spec secara statis dan eksekusi stub; `.env` tidak pernah dibundel
   dan harus disalin ke `_internal\\.env` pada PC operator (atau memakai variabel
   environment OS).
+
+### Fase 5.1 — Perbaikan Konfigurasi Indikator (Port COM & Baudrate)
+
+#### Task 5.2.1 — Port COM/Baudrate dari Menu Settings + Reload Tanpa Restart
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`04`, `05-2`, `06`, `50-1`) + `20-1-app-blueprint.md`, `20-2-weighbridge-domain.md`
+
+* **Prompt:**
+
+  > "Perbaiki agar Port COM & Baudrate yang disimpan dari menu Settings benar-benar dipakai pembaca indikator (sebelumnya hanya ditulis ke database), tetap dapat dikonfigurasi lewat `.env` sebagai fallback, dan setelah Simpan Pengaturan pembaca indikator di-reload tanpa menutup aplikasi."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, tidak ada baris > 88 kolom, dan perilaku reload terverifikasi headless tanpa perangkat keras."
+
+* **Status:** ✅ DONE (2026-12-10) — `hardware/serial_reader.py`
+  (`ScaleReaderConfig.from_scale_config(stored, settings)`: baris `scale_configs`
+  menang, `.env` fallback, helper `_field_text`/`_field_baudrate`;
+  `from_settings()` kini mendelegasikan), `core/app_coordinator.py`
+  (`_scale_generation` agar polling lama mati saat reader diganti,
+  `restart_scale_reader()` untuk bootstrap, `apply_scale_config()` async yang
+  menutup port lama lalu `open()` di `asyncio.to_thread` tanpa restart),
+  `modules/settings/settings_logic.py` (`ScaleConnection` dataclass + 
+  `read_connection()` proyeksi ORM-bebas), `modules/settings/settings_coordinator.py`
+  (`bootstrap_scale_reader()` dipanggil `main.py` setelah `start()` dan
+  `apply_scale_connection()` otomatis setelah `save_settings()` sukses, kegagalan
+  dilaporkan lewat `RESTART_FAILED_MESSAGE`), `modules/settings/settings_view.py`
+  (`RESTART_NOTE` tidak lagi menyebut restart aplikasi), `main.py` 30 baris
+  (reader distart lewat `settings.bootstrap_scale_reader()`), `README.md` +
+  `.env.example` (dokumentasi prioritas DB > `.env`). **1381 test PASS**;
+  coverage `hardware/serial_reader` **99%**, `modules/settings/settings_coordinator`
+  **91%**, `modules/settings/settings_logic` **89%**, `core/app_coordinator`
+  **85%**; seluruh baris ≤ 88 kolom. *Catatan:* `stability_tolerance_kg` dan
+  `zero_band_kg` pada `scale_configs` masih belum dipakai reader (reader memakai
+  `DEFAULT_STABILITY_TOLERANCE_KG`), dijadwalkan pada task toleransi berikutnya;
+  baris `scale_configs` pada database pengembangan saat ini `COM1@9600` sehingga
+  status header menjadi `Indikator terputus` bila COM1 tidak ada (set
+  `SCALE_SIMULATOR=true` atau perbaiki port lewat menu Settings).
+
+### Fase 5.2 — Parameter Frame UART Indikator (Data Bits, Parity, Stop Bits, Flow Control)
+
+#### Task 5.2.2 — Konfigurasi Frame UART di Menu Settings & Pembaca RS232
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`04`, `05-2`, `06`, `50-1`) + `20-1-app-blueprint.md`, `20-3-weighbridge-hardware.md`
+
+* **Prompt:**
+
+  > "Tambahkan konfigurasi frame UART (data bits, parity, stop bits, flow
+  > control) pada pengaturan indikator timbangan agar indikator lama 7-E-1 dapat
+  > dibaca tanpa mengubah kode, dan pastikan mode Simulator hanya aktif lewat
+  > `SCALE_SIMULATOR=true` atau Port COM yang kosong."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, nilai frame tersimpan
+  > ke database lewat migrasi Alembic yang punya `upgrade()`/`downgrade()` valid,
+  > dan tidak ada baris > 88 kolom."
+
+* **Status:** ✅ DONE (2026-12-10) — `models/master.py` (`SerialParity`,
+  `SerialStopBits`, `SerialFlowControl` + empat kolom `ScaleConfig` dengan
+  `CHECK`), migrasi `alembic/versions/20261210_2882001395bf_*.py` (empat kolom
+  `NOT NULL` ber-`server_default` 8-N-1, `downgrade()` simetris; sudah
+  diterapkan ke database pengembangan `jembatan_timbang`), `core/config.py`
+  (`SCALE_DATA_BITS`/`SCALE_PARITY`/`SCALE_STOP_BITS`/`SCALE_FLOW_CONTROL`),
+  `hardware/serial_reader.py` (`from_scale_config` memetakan frame ke
+  `bytesize`/`parity`/`stopbits`/`xonxoff`/`rtscts`/`dsrdtr`, properti
+  `frame_label`, nilai tak dikenal → default + log tanpa memblokir start-up),
+  `modules/settings/*` (empat dropdown baru, `validate_frame`, kombinasi stop bit
+  `1.5` hanya bersama 5 data bit), `README.md` + `.env.example` (dokumentasi
+  7-E-1). **1467 test PASS**; coverage `hardware/serial_reader` **99%**,
+  `models/master` **97%**, `modules/settings/settings_logic` **96%**,
+  `settings_state` **97%**, `settings_view` **99%**, `settings_coordinator`
+  **92%**, `core/app_coordinator` **99%**; seluruh baris ≤ 88 kolom (`ruff` belum
+  terpasang sehingga lint diperiksa manual). *Catatan:* `SCALE_SIMULATOR=false`
+  saja tidak cukup keluar dari mode Simulator - `SCALE_COM_PORT` (atau baris
+  `scale_configs.com_port`) wajib terisi.
+
+
+
+### Fase 5.3 — Perbaikan Runtime Form Relasi (Master Data)
+
+#### Task 5.3.1 — `MasterDataCoordinator._run_background` Tidak Kompatibel Flet 1.x
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `20-1`
+
+* **Prompt:**
+
+  > "Perbaiki error saat menyimpan atau menghapus data Relasi (Partner) di menu
+  > Master Data pada Flet 1.1.4."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, dan buktikan alur
+  > tambah/ubah/hapus Relasi berjalan pada klien Flet 1.1.4 sungguhan."
+
+* **Status:** ✅ DONE (2026-12-11) — akar masalah: `page.run_task` Flet 1.x hanya
+  menerima *coroutine function* (`inspect.iscoroutinefunction`) dan melempar
+  `TypeError("handler must be a coroutine function")`, sedangkan
+  `modules/master_data/master_coordinator.py` mengirim
+  `lambda: self.perform_save(...)` pada `submit_form()` dan
+  `lambda: self.perform_delete(...)` pada `confirm_delete()` sehingga tombol
+  `Simpan`/`Hapus` crash. Perbaikan: `_run_background()` membungkus handler apa
+  pun ke `async def runner()` (nama task dipertahankan lewat `runner.__name__`)
+  sebelum diserahkan ke `run_task`/`asyncio.run`. Regresi ditutup
+  `tests/unit/test_master_coordinator.py` (`StrictTaskPage` yang menolak handler
+  non-coroutine + `test_submit_form_schedules_a_coroutine_function` dan
+  `test_confirm_delete_schedules_a_coroutine_function`). **1469 test PASS**;
+  coverage `master_coordinator` **90%**, `master_logic` **96%**,
+  `master_state` **99%**, `master_view` **99%**; seluruh baris ≤ 88 kolom. Bukti
+  runtime: harness MVVC pada klien Flet nyata (login Admin → Master Data →
+  Relasi) berhasil membuat `HARNESS-001`, mengubah nama, lalu menghapusnya tanpa
+  traceback. *Catatan:* `state.success_message` masih belum pernah diisi
+  coordinator (banner sukses tidak tampil) — kandidat task UX berikutnya;
+  `_run_background` di lima coordinator lain sudah menerima coroutine
+  function/`functools.partial` sehingga tidak diubah (di luar scope).
+
+
+
+### Fase 5.4 — Multi-Sumber Kamera CCTV
+
+#### Task 5.4.1 — Sumber Kamera HTTP Auth, RTSP/RTMP DVR, & Webcam Lokal
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `20-1`, `20-3`
+
+* **Prompt:**
+
+  > "Tambahkan dukungan multi-sumber kamera pada plugin CCTV: snapshot HTTP
+  > dengan Basic/Digest auth, kanal RTSP/RTMP DVR/NVR, dan webcam laptop
+  > (`webcam:0`) agar foto penimbangan tetap dapat diambil pada berbagai merek
+  > kamera/DVR."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, dan buktikan
+  > pengambilan snapshot berhasil untuk HTTP auth, RTSP, dan `webcam:0`."
+
+* **Status:** ✅ DONE (2026-12-11) — `hardware/plugins/camera_source.py` baru
+  (`CameraSource` + `parse_camera_source` murni tanpa I/O, protokol
+  `CameraGrabber`, `HttpSnapshotGrabber` Basic+Digest lewat
+  `HTTPBasicAuthHandler`/`HTTPDigestAuthHandler` + `ProxyHandler({})` dengan
+  userinfo dikupas dari URL, `OpenCvFrameGrabber` lazy `import cv2` + cache
+  handle per-URL, backend `CAP_DSHOW`→`CAP_MSMF`→`CAP_ANY` untuk device dan
+  `CAP_FFMPEG` untuk RTSP/RTMP, `CAP_PROP_BUFFERSIZE=1`,
+  `CAP_PROP_OPEN/READ_TIMEOUT_MSEC`, flush `grab()` sebelum `retrieve()`,
+  `MultiSourceGrabber` sebagai dispatcher), `cctv_plugin.py` (injeksi
+  `grabber`, `capture()` dibungkus `asyncio.wait_for` + grace 2 s, validasi
+  payload kosong/`>8 MB`/bukan gambar, `stop()`/`configure()` melepas handle
+  OpenCV, pesan `ERROR_SNAPSHOT_TIMEOUT`/`ERROR_SNAPSHOT_NOT_IMAGE`),
+  `modules/settings/settings_logic.py` (`CAMERA_SOURCE_PREFIXES`,
+  `CAMERA_DEVICE_PREFIXES`, `CAMERA_SOURCE_FIELDS`, `normalise_camera_source`
+  + `ERROR_CAMERA_SOURCE_INVALID`/`ERROR_WEBCAM_INDEX_INVALID` yang hanya
+  dipakai `cctv_in_url`/`cctv_out_url` sehingga `normalise_endpoint_url` gate &
+  RFID tidak berubah), `modules/settings/settings_view.py` (label "Sumber
+  Kamera Masuk/Keluar", hint `http://… | rtsp://… | webcam:0`, subjudul bagian
+  plugin), `pyproject.toml` + `uv.lock`
+  (`[project.optional-dependencies] cameras = ["opencv-python>=4.10,<5"]`
+  sehingga instalasi dasar tetap tanpa dependensi), `README.md` (tabel sumber
+  kamera + contoh path per merek Hikvision/Dahua/Axis/Uniview),
+  `tests/unit/test_cctv_sources.py` (44 test) dan tambahan 22 test di
+  `tests/unit/test_settings_logic.py`. **1535 test PASS**; coverage
+  `camera_source` **93%**, `cctv_plugin` **100%**, `settings_logic` **97%**,
+  `settings_view` **99%**, `settings_coordinator` **92%**, `settings_state`
+  **98%**; seluruh baris ≤ 88 kolom. *Catatan:* verifikasi fisik (webcam
+  laptop, DVR HTTP auth, dan RTSP via VLC) belum dijalankan di mesin ini —
+  `uv sync --extra cameras` lalu uji manual di pos masih diperlukan; `rtmp://`
+  bersifat best-effort (DVR jarang mengekspos RTMP); kredensial DVR tersimpan
+  plaintext pada `scale_configs.cctv_in_url`/`cctv_out_url` sehingga menu
+  Settings tetap terkunci untuk Admin/Supervisor; `webcam:0` mengunci kamera
+  laptop selama handle terbuka.
+
+#### Task 5.4.2 — Pratinjau Kamera (Snapshot) di Layar Penimbangan
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `03`, `20-1`, `20-3`
+
+* **Prompt:**
+
+  > "Tampilkan pratinjau kamera CCTV di layar penimbangan: tombol **Ambil
+  > Gambar** untuk satu frame dan opsi pembaruan otomatis tiap satu detik,
+  > memakai pengambil snapshot yang sudah ada tanpa dependensi atau migrasi
+  > baru."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, dan buktikan
+  > pratinjau mengambil frame kamera tahap aktif tanpa menulis berkas serta
+  > tidak pernah menggagalkan penyimpanan tiket."
+
+* **Status:** ✅ DONE (2026-12-11) — `hardware/plugins/cctv_plugin.py`
+  (`snapshot_bytes(stage)` memakai `parse_camera_source()` + handle OpenCV yang
+  sudah di-cache, **tanpa** `_write_file`/`build_relative_path`),
+  `hardware/plugins/base.py` (`HardwarePluginManager.preview_frame(stage=...)`
+  → `b""` bila plugin tidak ada/nonaktif/tanpa `snapshot_bytes`, `PluginError`
+  & exception tak terduga ditelan + `record_error()`), `weighing_state.py`
+  (konstanta `CAMERA_*`, field `camera_available`/`camera_stage`/`camera_frame`
+  (`bytes`)/`camera_status`/`camera_auto`/`camera_busy`/`camera_error`, method
+  `set_camera_available`/`set_camera_stage`/`apply_camera_frame`/
+  `set_camera_error`/`set_camera_auto`/`clear_camera_frame`, property
+  `has_camera_frame`/`camera_stage_label`/`camera_summary`; `signature()`
+  diperluas sehingga repaint hanya saat frame berubah), `weighing_coordinator.py`
+  (`camera_interval_s` + clamp `CAMERA_PREVIEW_MIN_INTERVAL_S`,
+  `_camera_enabled()` membaca `cctv_enabled` + salah satu URL,
+  `perform_camera_preview`/`refresh_camera_preview`, `set_camera_auto`/
+  `start_camera_sync`/`stop_camera_sync`/`_camera_loop` yang melewati
+  `state.is_busy` serta dialog Zero-Net/VOID, `switch_stage` memindah kamera dan
+  menyegarkan saat auto, `handle_close` menghentikan loop; kegagalan kamera
+  hanya `state.camera_error`, **tidak** menyentuh `state.error_message`),
+  `weighing_view.py` (kartu `Pratinjau Kamera CCTV` di kolom kanan bawah
+  indikator: `ft.Image` `data:image/*;base64,...` yang di-encode sekali per
+  frame, placeholder, status jam+kamera, peringatan kuning, tombol **Ambil
+  Gambar**, `ft.Switch` **Auto (1 detik)**; kartu `visible=camera_available`),
+  `tests/fakes.py` (`StubPluginManager.preview_frame`/`previews`/
+  `preview_bytes`/`preview_error`, `RecordingPage` mendaftarkan `_camera_loop`
+  sebagai long-running task), `README.md` (subbagian *Pratinjau Kamera di Layar
+  Penimbangan*) dan 50 test baru (`test_hardware_plugins.py` 9,
+  `test_weighing_state.py` 11, `test_weighing_view.py` 7,
+  `test_weighing_coordinator.py` 23). **1585 test PASS**; coverage
+  `weighing_state` **100%**, `weighing_view` **100%**, `weighing_coordinator`
+  **99%**, `base.py` **100%**, `cctv_plugin` **100%**; seluruh baris kode ≤ 88
+  kolom.
+  *Catatan:* Flet 1.1.4 tidak punya `ft.Video`/`flet_video`/`ft.WebView`
+  sehingga pratinjau adalah snapshot berkala (1 fps realistis, bukan video
+  langsung); interval berupa konstanta (bukan kolom `scale_configs`, agar tanpa
+  revisi Alembic); pratinjau memakai sesi kamera yang sama dengan snapshot tiket
+  sehingga kamera tetap "dipegang" selama layar terbuka — verifikasi fisik
+  webcam/DVR di pos masih diperlukan.
+* **Tindak lanjut (2026-12-12):** pratinjau kamera berkedip karena
+  `ft.Image.gapless_playback` (default `False`) membuang frame lama begitu
+  `src` data URI diganti tiap detik. `weighing_view.py` kini memakai
+  `gapless_playback=True` dan hanya menulis `image.src` bila string-nya berubah,
+  dijaga 3 test baru di `test_weighing_view.py`. **1723 test PASS**.
+
+
+
+### Fase 5.5 — Redesign Kamera Berbasis Peran (3 Kamera, 5 Foto/Tiket)
+
+#### Task 5.5.1 — Skema `cameras` & `weighing_ticket_photos` + Seeder Kamera
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `04`, `05-2`, `20-1`, `20-3`
+
+* **Prompt:**
+
+  > "Ganti konfigurasi 2 kamera tetap (`cctv_in_url`/`cctv_out_url`) menjadi 3
+  > kamera berbasis peran (PLATE, LOAD, DO) pada tabel `cameras`, dan simpan
+  > kelima foto tiket (PLATE/IN, PLATE/OUT, LOAD/IN, LOAD/OUT, DO/IN) pada tabel
+  > anak `weighing_ticket_photos`, lengkap dengan migrasi Alembic, backfill path
+  > lama, dan seeder 3 kamera default."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, dan buktikan migrasi
+  > `upgrade head`/`downgrade` simetris serta backfill memindahkan ketiga path
+  > lama tanpa kehilangan data."
+
+* **Status:** ✅ DONE (2026-12-11) — Skema 3 kamera fungsional + 5 foto/tiket di
+  `models/master.py` (`CameraRole`, `CameraTrigger`, konstanta `DEFAULT_CAMERA_*`,
+  `MAX_CAMERA_*`, `ALLOWED_CAMERA_ROTATIONS`, model `Camera` dengan `role` unik,
+  `source` nullable, `trigger_stage` default `BOTH`, `jpeg_quality` 60–95,
+  `timeout_s` `Numeric(5, 2)`, lima `CHECK` bernama) dan `models/transaction.py`
+  (`PhotoRole`/`PhotoStage`/`PhotoSource`, model `TicketPhoto` dengan
+  `uq_weighing_ticket_photos_photo_slot`, FK `ticket_id` `CASCADE`, FK
+  `camera_id` `SET NULL`, relasi `WeighingTicket.photos` `selectin` +
+  `delete-orphan`); barrel `models/__init__.py` mengekspor seluruh simbol baru.
+  Migrasi Alembic `20261211_b7f1c2d3e4a5_create_cameras_and_ticket_photos.py`
+  (buat `cameras` + `weighing_ticket_photos` + 2 index, backfill
+  `cctv_in_path`→PLATE/IN, `cctv_out_path`→PLATE/OUT, `do_photo_path`→DO/IN
+  **tanpa** menghapus kolom lama; `downgrade()` drop index + dua tabel).
+  `core/seeder.py` (`DEFAULT_CAMERAS` = CAM-PLAT/CAM-MUATAN/CAM-SJ,
+  `seed_default_cameras()` idempoten per `role` dan dipanggil `main()` setelah
+  seeding admin). **1621 test PASS** (36 test baru); coverage `models/master`
+  **91%**, `models/transaction` **92%**, `core/seeder` **98%**; seluruh baris
+  kode ≤ 88 kolom.
+  *Catatan:* kolom lama (`cctv_in_path`, `cctv_out_path`, `do_photo_path`) masih
+  dipertahankan dan baru dihapus di Task 5.5.5 agar revisi antara tetap hijau;
+  backfill memberi `camera_id = NULL` karena konfigurasi lama hanya menyimpan
+  URL; plugin CCTV, menu Settings, dan layar timbang belum membaca tabel baru
+  (Task 5.5.2–5.5.4); uji `alembic` lama diperbarui memakai revisi target
+  eksplisit (`SERIAL_FRAME_BASE_REVISION`, `CAMERA_BASE_REVISION`) agar tidak
+  usang saat head bergeser.
+
+#### Task 5.5.2 — Kamera Berbasis Peran End-to-End + Guard Skema (gabungan 5.5.2–5.5.5)
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `04`
+  (termasuk subbagian *Migrasi Destruktif*), `05-2`, `20-1`, `20-3`
+
+* **Prompt:**
+
+  > "Sekali jalan tanpa mode dual-write: (1) plugin kamera membaca tabel
+  > `cameras` dan memotret sesuai `role` + `trigger_stage`, lalu meng-*upsert*
+  > `weighing_ticket_photos` per slot; (2) layar Timbang menampilkan tiga panel
+  > kamera (PLATE/LOAD/DO) plus unggah foto Surat Jalan; (3) menu Settings
+  > mendapat editor 3 kamera beserta uji koneksi; (4) riwayat dan laporan
+  > membaca kelima slot foto dari tabel anak; (5) hapus kolom legacy
+  > `cctv_in_path`, `cctv_out_path`, `do_photo_path`, `cctv_in_url`, dan
+  > `cctv_out_url` melalui satu revisi Alembic baru (backfill lalu drop);
+  > (6) tambahkan guard revisi skema saat aplikasi start agar kode baru tidak
+  > pernah berjalan di atas skema lama."
+
+* **Validation:**
+
+  > "Backup `pg_dump -Fc` dan hasil `alembic current` dicatat sebelum eksekusi;
+  > rehearsal `upgrade head` -> `downgrade <revisi sebelumnya>` -> `upgrade
+  > head` pada `TEST_DATABASE_URL` lulus; `uv run pytest` seluruhnya PASS; satu
+  > siklus penimbangan menghasilkan lima baris `weighing_ticket_photos`; `grep`
+  > membuktikan referensi kolom legacy hanya tersisa di `downgrade()` revisi
+  > migrasi dan riwayat roadmap."
+
+* **Status:** ✅ DONE (2026-12-11) — Kamera berbasis peran end-to-end. Plugin
+  `hardware/plugins/cctv_plugin.py` memotret per `role`/`trigger_stage` dan
+  meng-*upsert* `weighing_ticket_photos`; editor **Kamera Per Peran
+  (PLATE/LOAD/DO)** di `modules/settings/` (`settings_state.py` `CameraRow` +
+  `load_cameras`/`start_new_camera`/`set_camera_test`, `settings_logic.py`
+  `load_cameras`/`save_camera`/`delete_camera`/`test_camera_connection`,
+  `settings_view.py` kartu `CAMERA_SECTION_TITLE` + `settings_coordinator.py`
+  handler CRUD/Uji Koneksi); pratinjau `modules/weighing/` per peran; riwayat &
+  laporan `modules/history/` membaca lima slot foto dari tabel anak; revisi
+  destruktif `20261212_c1a2b3d4e5f6_switch_to_role_based_cameras.py` (backfill
+  tiga path lama ke `weighing_ticket_photos` lalu `downgrade()` mengembalikan
+  kolom+path) memusnahkan `cctv_in_path`/`cctv_out_path`/`do_photo_path`/
+  `cctv_in_url`/`cctv_out_url`; guard start `core/database.py`
+  (`EXPECTED_SCHEMA_REVISION`, `read_schema_revision`, `verify_schema_revision`)
+  dipanggil `AppCoordinator.guard_schema_revision()` dari `main()`.
+  **1720 test PASS**; coverage `core/database` **100%**, `modules/settings`
+  **92–98%**, `hardware/plugins` **93–100%**, TOTAL `modules`+`hardware`+`core`
+  **98%**; seluruh baris kode ≤ 88 kolom. *Catatan:* referensi literal kolom
+  legacy kini hanya tersisa di `downgrade()` revisi migrasi, test
+  backfill/downgrade, dua docstring riwayat (`models/master.py`,
+  `hardware/plugins/base.py`), dan roadmap; `EXPECTED_SCHEMA_REVISION` wajib
+  diperbarui setiap head bergeser (dijaga
+  `test_expected_schema_revision_is_the_packaged_alembic_head`). *Operasional:*
+  keluhan "error saat input relasi" bukan bug form — tabel `partners` lengkap dan
+  simpan Relasi lewat Logic sukses di DB live; penyebabnya guard skema menolak
+  start karena DB `jembatan_timbang` masih `2882001395bf`. Sesi ini menuntaskan
+  `upgrade head` (`2882001395bf` → `c1a2b3d4e5f6`) pada 2026-12-11 setelah backup
+  `pg_dump -Fc` (`%TEMP%\jembatan_timbang_20261211_173710.dump`, 61.212 byte,
+  177 entri TOC terbaca `pg_restore -l`) dan rehearsal `downgrade`→`upgrade` di
+  `jembatan_timbang_test`; seeder menyemai tiga kamera bawaan dan sumber lama
+  `webcam:0` dipulihkan ke `CAM-PLAT` via `SettingsLogic.save_camera`, data lain
+  utuh (tiket 1, partner 1, audit 34), guard start kini `OK`.
+
+#### Task 5.5.3 — Integrasi RFID / ANPR Reader ke Layar Timbang
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `02`,
+  `03`, `20-3`
+
+* **Prompt:**
+
+  > "Hubungkan plugin RFID/ANPR ke `weighing_state.plate_number`: pembacaan tag
+  > atau deteksi plat mengisi kolom nomor polisi secara asinkron tanpa
+  > menimpa ketikan manual operator, dan tanpa memblokir UI saat perangkat
+  > tidak merespons."
+
+* **Validation:**
+
+  > "Jalankan `uv run pytest`, pastikan seluruh test PASS, dan buktikan
+  > pembacaan tag mengisi plat, input manual tetap diprioritaskan, serta
+  > perangkat mati hanya menghasilkan peringatan ringan."
+

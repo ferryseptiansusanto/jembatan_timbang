@@ -23,8 +23,13 @@ from modules.history.history_state import (
     MARKER_OVERRIDE,
     MARKER_ZERO_NET,
     NO_DO_NUMBER_TEXT,
-    PHOTO_KIND_CCTV_OUT,
     PHOTO_KIND_DO,
+    PHOTO_KIND_LABELS,
+    PHOTO_KIND_LOAD_IN,
+    PHOTO_KIND_LOAD_OUT,
+    PHOTO_KIND_PLATE_IN,
+    PHOTO_KIND_PLATE_OUT,
+    PHOTO_KINDS,
     STATUS_CLOSED,
     STATUS_OPEN,
     TAB_HISTORY,
@@ -68,9 +73,13 @@ def sample_row(**overrides: object) -> TicketRow:
         "net_kg": Decimal("12250.00"),
         "supplier_weight_kg": Decimal("12300.00"),
         "weight_variance_kg": Decimal("-50.00"),
-        "do_photo_path": "2026/12/WB-20261208-0001_sj.jpg",
-        "cctv_in_path": "2026/12/WB-20261208-0001_in.jpg",
-        "cctv_out_path": "2026/12/WB-20261208-0001_out.jpg",
+        "photo_paths": {
+            PHOTO_KIND_DO: "2026/12/WB-20261208-0001_do.jpg",
+            PHOTO_KIND_PLATE_IN: "2026/12/WB-20261208-0001_PLATE_in.jpg",
+            PHOTO_KIND_PLATE_OUT: "2026/12/WB-20261208-0001_PLATE_out.jpg",
+            PHOTO_KIND_LOAD_IN: "2026/12/WB-20261208-0001_LOAD_in.jpg",
+            PHOTO_KIND_LOAD_OUT: "2026/12/WB-20261208-0001_LOAD_out.jpg",
+        },
     }
     values.update(overrides)
     return TicketRow(**values)  # type: ignore[arg-type]
@@ -286,19 +295,33 @@ def test_photo_availability_and_path_lookup() -> None:
     row = sample_row()
 
     assert row.has_do_photo is True
-    assert row.has_cctv_in is True
-    assert row.has_cctv_out is True
-    assert row.photo_path(PHOTO_KIND_DO) == row.do_photo_path
-    assert row.photo_path(PHOTO_KIND_CCTV_OUT) == row.cctv_out_path
+    assert row.has_photo(PHOTO_KIND_PLATE_IN) is True
+    assert row.has_photo(PHOTO_KIND_LOAD_OUT) is True
+    assert row.photo_path(PHOTO_KIND_DO) == row.photo_paths[PHOTO_KIND_DO]
+    assert row.photo_path(PHOTO_KIND_LOAD_OUT) == (
+        row.photo_paths[PHOTO_KIND_LOAD_OUT]
+    )
     assert row.photo_path("UNKNOWN") == ""
 
 
+def test_photo_kinds_cover_every_role_and_stage() -> None:
+    assert PHOTO_KINDS == (
+        PHOTO_KIND_DO,
+        PHOTO_KIND_PLATE_IN,
+        PHOTO_KIND_PLATE_OUT,
+        PHOTO_KIND_LOAD_IN,
+        PHOTO_KIND_LOAD_OUT,
+    )
+    assert set(PHOTO_KINDS) == set(PHOTO_KIND_LABELS)
+
+
 def test_missing_photo_paths_are_reported_as_unavailable() -> None:
-    row = sample_row(do_photo_path="", cctv_in_path="", cctv_out_path="")
+    row = sample_row(photo_paths={})
 
     assert row.has_do_photo is False
-    assert row.has_cctv_in is False
-    assert row.has_cctv_out is False
+    for kind in PHOTO_KINDS:
+        assert row.has_photo(kind) is False
+        assert row.photo_path(kind) == ""
 
 
 # ---------------------------------------------------------------------------

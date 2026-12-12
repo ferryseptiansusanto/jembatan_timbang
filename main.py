@@ -16,8 +16,11 @@ from modules.weighing.weighing_coordinator import WeighingCoordinator
 def main(page: ft.Page) -> None:
     """Start the weighbridge desktop application on ``page``."""
     app = AppCoordinator(page)
-    app.start_scale_reader()
-    SettingsCoordinator(app).start()
+    if not app.guard_schema_revision():
+        return
+    settings = SettingsCoordinator(app)
+    settings.start()
+    settings.bootstrap_scale_reader()
     MasterDataCoordinator(app).start()
     WeighingCoordinator(app).start()
     HistoryCoordinator(app).start()

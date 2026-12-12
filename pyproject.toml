@@ -19,6 +19,11 @@ dependencies = [
     "sqlalchemy>=2.0",
 ]
 
+[project.optional-dependencies]
+cameras = [
+    "opencv-python>=4.10,<5",
+]
+
 [tool.uv]
 # Desktop application (not a distributable library): the source packages live in
 # the top-level directories core/, hardware/, models/, and modules/.

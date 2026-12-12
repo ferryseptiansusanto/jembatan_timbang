@@ -7,6 +7,8 @@ without a database (``.cline/rules/02-architecture-mvvc.md``).
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -485,3 +487,68 @@ def test_current_identity_comes_from_the_shell(
 
     assert coordinator.current_user_id == 1
     assert coordinator.current_role == permissions.ROLE_SUPERVISOR
+
+
+class StrictTaskPage(FakePage):
+    """``FakePage`` that validates handlers like Flet 1.x ``page.run_task``.
+
+    Flet 1.x rejects any handler that is not a coroutine function with
+    ``TypeError("handler must be a coroutine function")``, so a plain
+    ``lambda: self.perform_save(...)`` would crash the real application.
+    """
+
+    def run_task(
+        self,
+        handler: Callable[..., Awaitable[Any]],
+        *args: Any,
+    ) -> None:
+        if not inspect.iscoroutinefunction(handler):
+            raise TypeError("handler must be a coroutine function")
+        super().run_task(handler, *args)
+
+
+def test_submit_form_schedules_a_coroutine_function(
+    master_state: MasterDataState,
+    stub_master_logic: StubMasterLogic,
+) -> None:
+    """``Simpan`` must hand Flet a coroutine function instead of a lambda."""
+    page = StrictTaskPage()
+    app = AppCoordinator(page)
+    coordinator = MasterDataCoordinator(
+        app, state=master_state, logic=stub_master_logic
+    )
+    sign_in(app, permissions.ROLE_ADMIN)
+    coordinator.open_master_data()
+    coordinator.open_create_form()
+    coordinator.update_form_input(FIELD_VEHICLE_PLATE, "b 9 xy")
+
+    coordinator.submit_form()
+
+    entity, payload, entity_id = stub_master_logic.save_calls[0]
+    assert entity == ENTITY_VEHICLES
+    assert payload[FIELD_VEHICLE_PLATE] == "b 9 xy"
+    assert entity_id is None
+    assert coordinator.state.is_form_open is False
+    assert coordinator.state.is_saving is False
+
+
+def test_confirm_delete_schedules_a_coroutine_function(
+    master_state: MasterDataState,
+    stub_master_logic: StubMasterLogic,
+) -> None:
+    """``Hapus`` must hand Flet a coroutine function instead of a lambda."""
+    page = StrictTaskPage()
+    app = AppCoordinator(page)
+    coordinator = MasterDataCoordinator(
+        app, state=master_state, logic=stub_master_logic
+    )
+    sign_in(app, permissions.ROLE_ADMIN)
+    coordinator.open_master_data()
+    coordinator.select_row(1, "L1234AB")
+    coordinator.open_delete_dialog()
+
+    coordinator.confirm_delete()
+
+    assert stub_master_logic.delete_calls == [(ENTITY_VEHICLES, 1)]
+    assert coordinator.state.is_deleting is False
+

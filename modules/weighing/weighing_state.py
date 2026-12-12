@@ -21,7 +21,9 @@ view layers:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Final
 
@@ -31,8 +33,33 @@ from core.shell_state import (
     SCALE_STATUS_SIMULATOR,
     format_weight_kg,
 )
+from hardware.plugins.camera_spec import (
+    CAMERA_ROLE_DO,
+    CAMERA_ROLE_LOAD,
+    CAMERA_ROLE_PLATE,
+    CAMERA_ROLES,
+    role_label,
+)
 
 __all__ = [
+    "CAMERA_AUTO_LABEL",
+    "CAMERA_ERROR_TEXT",
+    "CAMERA_PREVIEW_INTERVAL_S",
+    "CAMERA_PREVIEW_LABEL",
+    "CAMERA_PREVIEW_MIN_INTERVAL_S",
+    "CAMERA_ROLE_DO",
+    "CAMERA_ROLE_EMPTY_TEXT",
+    "CAMERA_ROLE_LABELS",
+    "CAMERA_ROLE_LOAD",
+    "CAMERA_ROLE_ORDER",
+    "CAMERA_ROLE_PLATE",
+    "CAMERA_ROLE_UNAVAILABLE_TEXT",
+    "CAMERA_ROLES",
+    "CAMERA_SECTION_SUBTITLE",
+    "CAMERA_SECTION_TITLE",
+    "CAMERA_STAGE_LABELS",
+    "CAMERA_STATUS_LABEL",
+    "CAMERA_TIME_FORMAT",
     "CHOICE_NONE_LABEL",
     "EMPTY_VALUE_DISPLAY",
     "FIELD_DO_NUMBER",
@@ -94,6 +121,36 @@ SUPPLIER_WEIGHT_EMPTY_TEXT: Final = "Belum diisi"
 # The extension list lives here so the View can hand it to ``ft.PickFiles``
 # without importing the Logic layer (which owns ``sqlalchemy``).
 PHOTO_EXTENSIONS: Final = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+
+# --- On screen CCTV preview (Task 5.4.2 + Task J.2) --------------------------
+# Flet 1.x cannot play RTSP/RTMP or MJPEG, so the weighing screen paints the
+# newest JPEG frame of every role based camera that fires at the active stage
+# instead of a video stream (``20-1-app-blueprint.md``).
+CAMERA_SECTION_TITLE: Final = "Pratinjau Kamera"
+CAMERA_SECTION_SUBTITLE: Final = (
+    "Gambar diambil dari kamera sesuai peran (nomor polisi, muatan, surat "
+    "jalan). Flet belum mendukung video langsung, jadi pratinjau diperbarui "
+    "saat tombol ditekan atau otomatis tiap satu detik."
+)
+CAMERA_PREVIEW_LABEL: Final = "Ambil Gambar"
+CAMERA_AUTO_LABEL: Final = "Auto (1 detik)"
+CAMERA_ROLE_EMPTY_TEXT: Final = "Belum ada gambar."
+CAMERA_ROLE_UNAVAILABLE_TEXT: Final = "Kamera ini tidak menangkap tahap aktif."
+CAMERA_STATUS_LABEL: Final = "Diperbarui {time} · {camera}"
+CAMERA_ERROR_TEXT: Final = "Pratinjau kamera gagal diambil."
+CAMERA_TIME_FORMAT: Final = "%H:%M:%S"
+CAMERA_STAGE_LABELS: Final[dict[str, str]] = {
+    STAGE_IN: "Kamera Masuk",
+    STAGE_OUT: "Kamera Keluar",
+}
+# Role based cameras (mirrors ``models.master.CameraRole``); the labels are
+# reused by the View cards so the Indonesian names live in one place.
+CAMERA_ROLE_ORDER: Final[tuple[str, ...]] = CAMERA_ROLES
+CAMERA_ROLE_LABELS: Final[dict[str, str]] = {
+    role: role_label(role) for role in CAMERA_ROLES
+}
+CAMERA_PREVIEW_INTERVAL_S: Final = 1.0
+CAMERA_PREVIEW_MIN_INTERVAL_S: Final = 0.3
 
 # --- Form field names --------------------------------------------------------
 FIELD_PLATE_NUMBER: Final = "plate_number"
@@ -411,6 +468,14 @@ class WeighingState:
     error_message: str = ""
     success_message: str = ""
     plugin_notice: str = ""
+    camera_available: bool = False
+    camera_stage: str = STAGE_IN
+    camera_roles: tuple[str, ...] = ()
+    camera_frames: dict[str, bytes] = field(default_factory=dict)
+    camera_statuses: dict[str, str] = field(default_factory=dict)
+    camera_errors: dict[str, str] = field(default_factory=dict)
+    camera_auto: bool = False
+    camera_busy: bool = False
 
     # ------------------------------------------------------------------
     # Stage
@@ -495,6 +560,53 @@ class WeighingState:
     def has_photo(self) -> bool:
         """``True`` when a Surat Jalan photo has already been copied."""
         return bool(self.photo_path)
+
+    # ------------------------------------------------------------------
+    # On screen CCTV preview (Task 5.4.2 + Task J.2)
+    # ------------------------------------------------------------------
+    @property
+    def has_camera_frame(self) -> bool:
+        """``True`` while at least one role still holds a preview frame."""
+        return any(self.camera_frames.values())
+
+    @property
+    def camera_stage_label(self) -> str:
+        """Short Indonesian name of the weighing stage of the preview."""
+        return CAMERA_STAGE_LABELS.get(self.camera_stage, self.camera_stage)
+
+    def is_camera_role_visible(self, role: str) -> bool:
+        """``True`` when ``role`` must show a card for the active stage."""
+        return (role or "").strip().upper() in self.camera_roles
+
+    def camera_frame_for(self, role: str) -> bytes:
+        """Newest preview frame of ``role`` (``b""`` before the first capture)."""
+        return self.camera_frames.get(self._camera_role_key(role), b"")
+
+    def camera_status_for(self, role: str) -> str:
+        """Clock/camera line of ``role`` (``""`` before the first capture)."""
+        return self.camera_statuses.get(self._camera_role_key(role), "")
+
+    def camera_error_for(self, role: str) -> str:
+        """Soft preview failure of ``role`` (``""`` while the camera works)."""
+        return self.camera_errors.get(self._camera_role_key(role), "")
+
+    def camera_summary_for(self, role: str) -> str:
+        """One line status of ``role``'s card (error, clock, or placeholder)."""
+        error = self.camera_error_for(role)
+        if error:
+            return error
+        if not self.is_camera_role_visible(role):
+            return CAMERA_ROLE_UNAVAILABLE_TEXT
+        return self.camera_status_for(role) or CAMERA_ROLE_EMPTY_TEXT
+
+    def camera_role_label(self, role: str) -> str:
+        """Indonesian label of ``role`` (``"Nomor Polisi"``, ``"Muatan"``, ...)."""
+        return CAMERA_ROLE_LABELS.get(self._camera_role_key(role), role)
+
+    @staticmethod
+    def _camera_role_key(role: str) -> str:
+        """Normalise ``role`` to its upper case code."""
+        return (role or "").strip().upper()
 
     @property
     def selected_ticket(self) -> OpenTicketRow | None:
@@ -752,12 +864,102 @@ class WeighingState:
         """
         self.plugin_notice = (message or "").strip()
 
+    # ------------------------------------------------------------------
+    # On screen CCTV preview (Task 5.4.2 + Task J.2)
+    # ------------------------------------------------------------------
+    def set_camera_available(self, available: bool) -> None:
+        """Show or hide the preview cards of the weighing panel.
+
+        Turning the preview off also stops the automatic refresh and drops every
+        stored frame, so a station without a CCTV plugin never keeps a stale
+        picture on screen (``20-3-weighbridge-hardware.md``).
+        """
+        self.camera_available = bool(available)
+        if self.camera_available:
+            return
+        self.clear_camera_frames()
+        self.camera_roles = ()
+        self.camera_auto = False
+
+    def set_camera_roles(self, roles: Iterable[str]) -> None:
+        """Publish the camera roles that fire at the active weighing stage.
+
+        Roles outside :data:`CAMERA_ROLES` are ignored and the frames of a role
+        that no longer fires (the ``DO`` camera at Timbang 2, for example) are
+        dropped so the panel never shows an outdated picture.
+        """
+        keys = tuple(
+            dict.fromkeys(
+                key
+                for key in (self._camera_role_key(role) for role in roles or ())
+                if key in CAMERA_ROLES
+            )
+        )
+        if keys == self.camera_roles:
+            return
+        self.camera_roles = keys
+        for role in tuple(self.camera_frames):
+            if role in keys:
+                continue
+            self.camera_frames.pop(role, None)
+            self.camera_statuses.pop(role, None)
+            self.camera_errors.pop(role, None)
+
+    def set_camera_stage(self, stage: str) -> None:
+        """Point the preview at the cameras of ``stage`` and drop old frames."""
+        if stage not in (STAGE_IN, STAGE_OUT):
+            raise ValueError(f"Tahap penimbangan '{stage}' tidak dikenal.")
+        if stage == self.camera_stage:
+            return
+        self.camera_stage = stage
+        self.clear_camera_frames()
+
+    def apply_camera_frame(self, role: str, payload: bytes, moment: datetime) -> None:
+        """Store one preview frame of ``role`` with the clock of its capture."""
+        key = self._camera_role_key(role)
+        if key not in CAMERA_ROLES:
+            raise ValueError(f"Peran kamera '{role}' tidak dikenal.")
+        frame = bytes(payload or b"")
+        if not frame:
+            self.set_camera_error(key, CAMERA_ERROR_TEXT)
+            return
+        self.camera_frames[key] = frame
+        self.camera_errors.pop(key, None)
+        self.camera_statuses[key] = CAMERA_STATUS_LABEL.format(
+            time=f"{moment:{CAMERA_TIME_FORMAT}}",
+            camera=self.camera_role_label(key),
+        )
+
+    def set_camera_error(self, role: str, message: str) -> None:
+        """Publish a soft preview failure of ``role`` (never ``error_message``).
+
+        A dead camera must not look like a failed ticket, so the preview keeps
+        the last good frame and only reports the problem below the picture. An
+        empty ``role`` applies the message to every visible card.
+        """
+        text = (message or "").strip() or CAMERA_ERROR_TEXT
+        key = self._camera_role_key(role)
+        for target in (key,) if key else self.camera_roles:
+            self.camera_errors[target] = text
+
+    def set_camera_auto(self, enabled: bool) -> None:
+        """Turn the automatic one second preview refresh on or off."""
+        self.camera_auto = bool(enabled) and self.camera_available
+
+    def clear_camera_frames(self) -> None:
+        """Forget every preview frame, its clock, and the preview errors."""
+        self.camera_frames.clear()
+        self.camera_statuses.clear()
+        self.camera_errors.clear()
+
     def signature(self) -> tuple[object, ...]:
         """Hashable snapshot used to repaint only when something changed.
 
         The dialog text entries (``pin_input``, ``void_reason``,
         ``dialog_error``) are intentionally excluded: they never change the
-        main panel, so a keystroke must not repaint the whole screen.
+        main panel, so a keystroke must not repaint the whole screen. The CCTV
+        preview fields are included so the one second refresh loop only
+        repaints when a new frame really arrived.
         """
         return (
             self.operator_name,
@@ -790,6 +992,15 @@ class WeighingState:
             self.error_message,
             self.success_message,
             self.plugin_notice,
+            self.camera_available,
+            self.camera_stage,
+            self.camera_roles,
+            tuple(sorted(self.camera_errors.items())),
+            tuple(
+                (role, len(frame), self.camera_statuses.get(role, ""))
+                for role, frame in sorted(self.camera_frames.items())
+            ),
+            self.camera_auto,
         )
 
     @staticmethod

@@ -9,8 +9,11 @@ Scope (``20-1-app-blueprint.md``, Task T1.2.1):
 * validate and persist the ``scale_configs`` row: indicator port + baudrate, the
   shared image directory and the four load cell parameters,
 * validate and persist the optional hardware plugin block (Task T4.1.1): the
-  CCTV / barrier gate / RFID-ANPR enable flags plus their ``http(s)`` endpoint
+  CCTV / barrier gate / RFID-ANPR enable flags plus the ``http(s)`` endpoint
   URLs, so the weighing coordinator can drive those devices,
+* manage the role based cameras (Task 5.5.2): ``PLATE``, ``LOAD``, and ``DO``
+  rows of the ``cameras`` table, each with its own source, trigger stage, and
+  timeout, plus a headless ``Uji Koneksi`` snapshot test,
 * compute the two layer tolerance figures with ``Decimal`` only::
 
       margin_error  = loadcell_count * loadcell_capacity_kg * error_percent / 100
@@ -28,10 +31,13 @@ back and publishes the message on ``state.error_message``.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -46,69 +52,124 @@ from sqlalchemy.orm import Session
 from core import security
 from core.base_logic import BaseLogic
 from core.config import PROJECT_ROOT, Settings, get_settings
-from core.exceptions import BackupError
+from core.exceptions import BackupError, PluginError
+from hardware.plugins.base import STAGE_IN
+from hardware.plugins.camera_source import CameraGrabber, MultiSourceGrabber
+from hardware.plugins.camera_spec import CameraSpec
+from hardware.plugins.cctv_plugin import CctvPlugin
 from models.auth import User
 from models.base import Base
 from models.master import (
     DEFAULT_BAUDRATE,
+    DEFAULT_CAMERA_TIMEOUT_S,
     DEFAULT_COM_PORT,
+    DEFAULT_DATA_BITS,
+    DEFAULT_FLOW_CONTROL,
     DEFAULT_LOADCELL_CAPACITY_KG,
     DEFAULT_LOADCELL_COUNT,
     DEFAULT_LOADCELL_ERROR_PERCENT,
     DEFAULT_MIN_NET_WEIGHT_KG,
+    DEFAULT_PARITY,
+    DEFAULT_STOP_BITS,
+    MAX_CAMERA_NAME_LENGTH,
+    MAX_CAMERA_SOURCE_LENGTH,
+    MAX_CODE_LENGTH,
+    Camera,
+    CameraRole,
+    CameraTrigger,
     ScaleConfig,
+    SerialFlowControl,
+    SerialParity,
+    SerialStopBits,
 )
 from models.transaction import AuditLog
 from modules.settings.settings_state import (
     BAUDRATE_OPTIONS,
+    CAMERA_ROLE_LABELS,
+    CAMERA_ROLES,
+    CAMERA_TRIGGERS,
+    DEFAULT_CAMERA_TIMEOUT_TEXT,
     FIELD_BASE_IMAGE_URL,
     FIELD_BAUDRATE,
-    FIELD_CCTV_IN_URL,
-    FIELD_CCTV_OUT_URL,
+    FIELD_CAMERA_CODE,
+    FIELD_CAMERA_NAME,
+    FIELD_CAMERA_ROLE,
+    FIELD_CAMERA_SOURCE,
+    FIELD_CAMERA_TIMEOUT,
+    FIELD_CAMERA_TRIGGER,
     FIELD_COM_PORT,
+    FIELD_DATA_BITS,
+    FIELD_FLOW_CONTROL,
     FIELD_GATE_ENDPOINT_URL,
     FIELD_LOADCELL_CAPACITY_KG,
     FIELD_LOADCELL_COUNT,
     FIELD_LOADCELL_ERROR_PERCENT,
     FIELD_MIN_NET_WEIGHT_KG,
+    FIELD_PARITY,
     FIELD_RFID_ANPR_ENDPOINT,
+    FIELD_STOP_BITS,
     PLUGIN_TOGGLES,
     TOGGLE_CCTV_ENABLED,
     TOGGLE_GATE_ENABLED,
     TOGGLE_RFID_ANPR_ENABLED,
+    CameraRow,
     SettingsState,
 )
+
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "ACTION_CHANGE_PASSWORD",
+    "ACTION_DELETE_CAMERA",
     "ACTION_EXPORT_BACKUP",
+    "ACTION_SAVE_CAMERA",
     "ACTION_UPDATE_SETTINGS",
     "ALLOWED_BAUDRATES",
+    "ALLOWED_DATA_BITS",
+    "ALLOWED_FLOW_CONTROLS",
+    "ALLOWED_PARITIES",
+    "ALLOWED_STOP_BITS",
     "BACKUP_SCHEMA_VERSION",
     "BackupResult",
+    "CAMERA_DEVICE_PREFIXES",
+    "CAMERA_SOURCE_PREFIXES",
+    "MAX_CAMERA_DEVICE_INDEX",
+    "ScaleConnection",
     "SettingsLogic",
     "calculate_margin_error_kg",
     "calculate_valid_threshold_kg",
     "default_form_values",
     "format_decimal_text",
     "normalise_base_image_url",
+    "normalise_camera_code",
+    "normalise_camera_name",
+    "normalise_camera_source",
     "normalise_com_port",
     "normalise_endpoint_url",
     "parse_amount",
     "parse_baudrate",
+    "parse_camera_timeout_s",
     "parse_count",
+    "parse_data_bits",
+    "parse_flow_control",
+    "parse_parity",
+    "parse_stop_bits",
     "slugify",
+    "validate_frame",
 ]
 
 # --- Audit trail -------------------------------------------------------------
 ACTION_UPDATE_SETTINGS: Final = "UPDATE_SETTINGS"
 ACTION_EXPORT_BACKUP: Final = "EXPORT_BACKUP"
 ACTION_CHANGE_PASSWORD: Final = "CHANGE_PASSWORD"
+ACTION_SAVE_CAMERA: Final = "SAVE_CAMERA"
+ACTION_DELETE_CAMERA: Final = "DELETE_CAMERA"
 AUDIT_TARGET_TABLE: Final = "scale_configs"
 AUDIT_TARGET_USER: Final = "users"
+AUDIT_TARGET_CAMERA: Final = "cameras"
 AUDIT_TARGET_DATABASE: Final = "database"
+
 
 # --- Backup ------------------------------------------------------------------
 BACKUP_SCHEMA_VERSION: Final = 1
@@ -123,6 +184,14 @@ PERCENT_DIVISOR: Final = Decimal("100")
 ALLOWED_BAUDRATES: Final[tuple[int, ...]] = tuple(
     int(option) for option in BAUDRATE_OPTIONS
 )
+ALLOWED_DATA_BITS: Final[tuple[int, ...]] = (5, 6, 7, 8)
+ALLOWED_PARITIES: Final[tuple[str, ...]] = tuple(item.value for item in SerialParity)
+ALLOWED_STOP_BITS: Final[tuple[str, ...]] = tuple(
+    item.value for item in SerialStopBits
+)
+ALLOWED_FLOW_CONTROLS: Final[tuple[str, ...]] = tuple(
+    item.value for item in SerialFlowControl
+)
 MIN_LOADCELL_COUNT: Final = 1
 MAX_LOADCELL_COUNT: Final = 32
 MAX_LOADCELL_CAPACITY_KG: Final = Decimal("1000000.00")
@@ -133,7 +202,21 @@ _POSIX_TTY_PATTERN: Final = re.compile(r"^/dev/tty[A-Za-z0-9._-]+$")
 _WINDOWS_ABSOLUTE_PATTERN: Final = re.compile(r"^[A-Za-z]:[\\/]")
 _SLUG_PATTERN: Final = re.compile(r"[^a-z0-9]+")
 _HTTP_URL_PREFIXES: Final = ("http://", "https://")
+# The CCTV fields accept more than plain HTTP: a DVR channel is served over
+# RTSP/RTMP and a commissioning station may use the laptop camera.
+CAMERA_SOURCE_PREFIXES: Final[tuple[str, ...]] = (
+    "http://",
+    "https://",
+    "rtsp://",
+    "rtsps://",
+    "rtmp://",
+)
+CAMERA_DEVICE_PREFIXES: Final[tuple[str, ...]] = ("webcam:", "device:")
+MAX_CAMERA_DEVICE_INDEX: Final = 16
 MAX_ENDPOINT_LENGTH: Final = 255
+MAX_CAMERA_TIMEOUT_S: Final = Decimal("60")
+TIMEOUT_QUANTUM: Final = Decimal("0.01")
+_CAMERA_CODE_PATTERN: Final = re.compile(r"^[A-Z0-9][A-Z0-9-]*$")
 
 # --- Indonesian messages -----------------------------------------------------
 ERROR_COM_PORT_EMPTY: Final = "Port COM wajib diisi, contoh COM3."
@@ -143,6 +226,20 @@ ERROR_COM_PORT_INVALID: Final = (
 ERROR_BAUDRATE_INVALID: Final = (
     "Baudrate harus salah satu dari 1200, 2400, 4800, 9600, 19200, 38400, "
     "57600, atau 115200."
+)
+ERROR_DATA_BITS_INVALID: Final = (
+    "Data bits harus 5, 6, 7, atau 8 (indikator lama biasanya memakai 7)."
+)
+ERROR_PARITY_INVALID: Final = (
+    "Parity harus N (none), E (even), O (odd), M (mark), atau S (space). "
+    "Indikator 7-E-1 memakai E."
+)
+ERROR_STOP_BITS_INVALID: Final = "Stop bits harus 1, 1.5, atau 2."
+ERROR_STOP_BITS_COMBINATION: Final = (
+    "Stop bits 1.5 hanya dapat dipakai bersama data bits 5."
+)
+ERROR_FLOW_CONTROL_INVALID: Final = (
+    "Flow control harus NONE, XONXOFF, RTSCTS, atau DSRDTR."
 )
 ERROR_BASE_IMAGE_URL: Final = (
     "Folder penyimpanan foto harus berupa path absolut (contoh D:/timbang/images "
@@ -179,8 +276,17 @@ ERROR_ENDPOINT_INVALID: Final = (
 ERROR_ENDPOINT_TOO_LONG: Final = (
     "{label} terlalu panjang (maksimal 255 karakter)."
 )
+ERROR_CAMERA_SOURCE_INVALID: Final = (
+    "{label} harus berupa URL http(s)://, rtsp://, rtmp://, atau kamera lokal "
+    "webcam:0."
+)
+ERROR_WEBCAM_INDEX_INVALID: Final = (
+    "{label} memakai nomor kamera yang tidak valid. Gunakan webcam:0 sampai "
+    "webcam:{maximum}."
+)
 ERROR_CCTV_URL_REQUIRED: Final = (
-    "Aktifkan CCTV memerlukan minimal satu URL snapshot kamera masuk atau keluar."
+    "Aktifkan CCTV memerlukan minimal satu kamera aktif yang sudah memiliki "
+    "sumber gambar pada daftar kamera di bawah."
 )
 ERROR_GATE_ENDPOINT_REQUIRED: Final = (
     "Aktifkan barrier gate memerlukan endpoint HTTP palang otomatis."
@@ -188,20 +294,76 @@ ERROR_GATE_ENDPOINT_REQUIRED: Final = (
 ERROR_RFID_ANPR_ENDPOINT_REQUIRED: Final = (
     "Aktifkan RFID/ANPR memerlukan endpoint HTTP layanan pembaca."
 )
+ERROR_CAMERA_CODE_REQUIRED: Final = "Kode kamera wajib diisi, contoh CAM-PLAT."
+ERROR_CAMERA_CODE_INVALID: Final = (
+    "Kode kamera hanya boleh berisi huruf kapital, angka, dan tanda hubung "
+    "(maksimal 20 karakter, contoh CAM-PLAT)."
+)
+ERROR_CAMERA_NAME_REQUIRED: Final = "Nama kamera wajib diisi."
+ERROR_CAMERA_NAME_TOO_LONG: Final = (
+    "Nama kamera terlalu panjang (maksimal 120 karakter)."
+)
+ERROR_CAMERA_ROLE_INVALID: Final = (
+    "Peran kamera harus PLATE, LOAD, atau DO."
+)
+ERROR_CAMERA_TRIGGER_INVALID: Final = (
+    "Pemicu kamera harus IN, OUT, atau BOTH."
+)
+ERROR_CAMERA_TIMEOUT_INVALID: Final = (
+    "Batas waktu potret harus berupa angka lebih besar dari 0 detik."
+)
+ERROR_CAMERA_TIMEOUT_RANGE: Final = (
+    "Batas waktu potret maksimal 60 detik."
+)
+ERROR_CAMERA_NOT_FOUND: Final = (
+    "Kamera yang dipilih tidak ditemukan. Muat ulang daftar kamera."
+)
+ERROR_CAMERA_SOURCE_REQUIRED: Final = (
+    "Sumber gambar kamera {code} wajib diisi bila kamera diaktifkan."
+)
+ERROR_CAMERA_CODE_TAKEN: Final = "Kode kamera {code} sudah dipakai kamera lain."
+ERROR_CAMERA_ROLE_TAKEN: Final = (
+    "Peran {label} sudah dipakai kamera {code}. Satu peran hanya boleh memiliki "
+    "satu kamera."
+)
+SUCCESS_CAMERA_SAVED: Final = "Kamera {code} berhasil disimpan."
+SUCCESS_CAMERA_DELETED: Final = "Kamera {code} berhasil dihapus."
+SUCCESS_CAMERA_TEST: Final = (
+    "Koneksi kamera {code} berhasil. Gambar diterima ({size} KB, {elapsed:.1f} s)."
+)
+ERROR_CAMERA_TEST: Final = "Koneksi kamera {code} gagal: {reason}"
 
 # --- Hardware plugin endpoint labels (Task T4.1.1) ---------------------------
 PLUGIN_URL_LABELS: Final[dict[str, str]] = {
-    FIELD_CCTV_IN_URL: "URL snapshot kamera masuk",
-    FIELD_CCTV_OUT_URL: "URL snapshot kamera keluar",
     FIELD_GATE_ENDPOINT_URL: "Endpoint barrier gate",
     FIELD_RFID_ANPR_ENDPOINT: "Endpoint RFID/ANPR",
 }
 
 SUCCESS_SETTINGS_SAVED: Final = (
-    "Pengaturan timbangan berhasil disimpan. Port serial baru berlaku setelah "
-    "aplikasi dijalankan ulang."
+    "Pengaturan timbangan berhasil disimpan. Pembaca indikator langsung memakai "
+    "Port COM, Baudrate, dan format frame terbaru tanpa menutup aplikasi."
 )
 SUCCESS_PASSWORD_CHANGED: Final = "Password berhasil diganti."
+
+
+@dataclass(frozen=True, slots=True)
+class ScaleConnection:
+    """Detached copy of the indicator connection stored in ``scale_configs``.
+
+    The View/Coordinator layers must never hold a live ORM instance, so the Logic
+    projects the row onto this plain dataclass. ``hardware.serial_reader`` reads
+    the ``com_port``/``baudrate``/frame attributes through duck typing, which
+    keeps the dependency direction ``modules -> hardware`` only
+    (``.cline/rules/02-architecture-mvvc.md``). Empty framing fields mean "not
+    configured yet" so the reader falls back to the ``.env`` values.
+    """
+
+    com_port: str = ""
+    baudrate: int = 0
+    data_bits: int = 0
+    parity: str = ""
+    stop_bits: str = ""
+    flow_control: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +452,47 @@ def parse_baudrate(raw: str | None) -> int:
     return value
 
 
+def parse_data_bits(raw: str | None) -> int:
+    """Validate the UART data bits (``5``, ``6``, ``7``, or ``8``)."""
+    text = (raw or "").strip()
+    if not text or not text.isdigit():
+        raise ValueError(ERROR_DATA_BITS_INVALID)
+    value = int(text)
+    if value not in ALLOWED_DATA_BITS:
+        raise ValueError(ERROR_DATA_BITS_INVALID)
+    return value
+
+
+def parse_parity(raw: str | None) -> str:
+    """Validate the UART parity code (``N``, ``E``, ``O``, ``M``, or ``S``)."""
+    text = (raw or "").strip().upper()
+    if text not in ALLOWED_PARITIES:
+        raise ValueError(ERROR_PARITY_INVALID)
+    return text
+
+
+def parse_stop_bits(raw: str | None) -> str:
+    """Validate the UART stop bits (``1``, ``1.5``, or ``2``)."""
+    text = (raw or "").strip()
+    if text not in ALLOWED_STOP_BITS:
+        raise ValueError(ERROR_STOP_BITS_INVALID)
+    return text
+
+
+def parse_flow_control(raw: str | None) -> str:
+    """Validate the serial handshake mode (``NONE``/``XONXOFF``/``RTSCTS``/...)."""
+    text = (raw or "").strip().upper()
+    if text not in ALLOWED_FLOW_CONTROLS:
+        raise ValueError(ERROR_FLOW_CONTROL_INVALID)
+    return text
+
+
+def validate_frame(data_bits: int, stop_bits: str) -> None:
+    """Reject the ``stop bits 1.5`` + non five data bits combination."""
+    if stop_bits == SerialStopBits.ONE_POINT_FIVE.value and data_bits != 5:
+        raise ValueError(ERROR_STOP_BITS_COMBINATION)
+
+
 def normalise_base_image_url(raw: str | None) -> str | None:
     """Return a trimmed absolute path/URL, or ``None`` when left empty."""
     text = (raw or "").strip()
@@ -318,6 +521,86 @@ def normalise_endpoint_url(raw: str | None, label: str) -> str | None:
         raise ValueError(ERROR_ENDPOINT_TOO_LONG.format(label=label))
     if not text.lower().startswith(_HTTP_URL_PREFIXES):
         raise ValueError(ERROR_ENDPOINT_INVALID.format(label=label))
+    return text
+
+
+def _normalise_webcam_source(text: str, prefix: str, label: str) -> str:
+    """Return ``webcam:<n>`` for ``text``, rejecting an invalid index."""
+    raw_index = text[len(prefix) :].strip()
+    try:
+        index = int(raw_index, 10)
+    except ValueError:
+        index = -1
+    if index < 0 or index > MAX_CAMERA_DEVICE_INDEX:
+        raise ValueError(
+            ERROR_WEBCAM_INDEX_INVALID.format(
+                label=label,
+                maximum=MAX_CAMERA_DEVICE_INDEX,
+            )
+        )
+    return f"webcam:{index}"
+
+
+def normalise_camera_source(raw: str | None, label: str) -> str | None:
+    """Return a trimmed camera source accepted by the CCTV plugin.
+
+    Unlike :func:`normalise_endpoint_url` this also accepts the RTSP/RTMP
+    stream of a DVR/NVR and the local ``webcam:<n>`` device, mirroring
+    :func:`hardware.plugins.camera_source.parse_camera_source`.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if len(text) > MAX_ENDPOINT_LENGTH:
+        raise ValueError(ERROR_ENDPOINT_TOO_LONG.format(label=label))
+    lowered = text.lower()
+    for prefix in CAMERA_DEVICE_PREFIXES:
+        if lowered.startswith(prefix):
+            return _normalise_webcam_source(text, prefix, label)
+    if lowered.startswith(CAMERA_SOURCE_PREFIXES):
+        host = text.split("://", 1)[1] if "://" in text else ""
+        if host.strip("/"):
+            return text
+    raise ValueError(ERROR_CAMERA_SOURCE_INVALID.format(label=label))
+
+
+def parse_camera_timeout_s(raw: str | None) -> Decimal:
+    """Return the snapshot timeout of one camera as ``Decimal`` seconds.
+
+    Accepts ``5``, ``5.5``, and the Indonesian ``5,5`` notation; the value is
+    rounded to 0.01 s because ``cameras.timeout_s`` is ``Numeric(5, 2)``.
+    """
+    text = (raw or "").strip().replace(",", ".")
+    if not text:
+        raise ValueError(ERROR_CAMERA_TIMEOUT_INVALID)
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(ERROR_CAMERA_TIMEOUT_INVALID) from exc
+    if not value.is_finite() or value <= 0:
+        raise ValueError(ERROR_CAMERA_TIMEOUT_INVALID)
+    if value > MAX_CAMERA_TIMEOUT_S:
+        raise ValueError(ERROR_CAMERA_TIMEOUT_RANGE)
+    return value.quantize(TIMEOUT_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+def normalise_camera_code(raw: str | None) -> str:
+    """Return the camera code in ``CAM-PLAT`` form (uppercase, dashed)."""
+    text = "-".join((raw or "").split()).upper()
+    if not text:
+        raise ValueError(ERROR_CAMERA_CODE_REQUIRED)
+    if len(text) > MAX_CODE_LENGTH or not _CAMERA_CODE_PATTERN.match(text):
+        raise ValueError(ERROR_CAMERA_CODE_INVALID)
+    return text
+
+
+def normalise_camera_name(raw: str | None) -> str:
+    """Return the camera name with collapsed whitespace."""
+    text = " ".join((raw or "").split())
+    if not text:
+        raise ValueError(ERROR_CAMERA_NAME_REQUIRED)
+    if len(text) > MAX_CAMERA_NAME_LENGTH:
+        raise ValueError(ERROR_CAMERA_NAME_TOO_LONG)
     return text
 
 
@@ -366,6 +649,12 @@ def default_form_values(settings: Settings | None = None) -> dict[str, str]:
     return {
         FIELD_COM_PORT: resolved.scale_com_port.strip() or DEFAULT_COM_PORT,
         FIELD_BAUDRATE: str(resolved.scale_baudrate or DEFAULT_BAUDRATE),
+        FIELD_DATA_BITS: str(resolved.scale_data_bits or DEFAULT_DATA_BITS),
+        FIELD_PARITY: (resolved.scale_parity or DEFAULT_PARITY).strip().upper(),
+        FIELD_STOP_BITS: (resolved.scale_stop_bits or DEFAULT_STOP_BITS).strip(),
+        FIELD_FLOW_CONTROL: (
+            resolved.scale_flow_control or DEFAULT_FLOW_CONTROL
+        ).strip().upper(),
         FIELD_BASE_IMAGE_URL: (resolved.base_image_url or "").strip(),
         FIELD_LOADCELL_COUNT: str(DEFAULT_LOADCELL_COUNT),
         FIELD_LOADCELL_CAPACITY_KG: format_decimal_text(
@@ -375,11 +664,16 @@ def default_form_values(settings: Settings | None = None) -> dict[str, str]:
             DEFAULT_LOADCELL_ERROR_PERCENT
         ),
         FIELD_MIN_NET_WEIGHT_KG: format_decimal_text(DEFAULT_MIN_NET_WEIGHT_KG),
-        FIELD_CCTV_IN_URL: "",
-        FIELD_CCTV_OUT_URL: "",
         FIELD_GATE_ENDPOINT_URL: "",
         FIELD_RFID_ANPR_ENDPOINT: "",
     }
+
+
+def _enum_text(value: Any) -> str:
+    """Return the plain database value of an enum column (``"PLATE"``)."""
+    if isinstance(value, Enum):
+        return str(value.value).strip().upper()
+    return str(value or "").strip().upper()
 
 
 def _to_jsonable(value: Any) -> Any:
@@ -427,8 +721,15 @@ class SettingsLogic(BaseLogic):
         self,
         state: SettingsState | None = None,
         session: Session | None = None,
+        *,
+        grabber_factory: Callable[[], CameraGrabber] | None = None,
     ) -> None:
         super().__init__(state, session)
+        # ``Uji Koneksi`` captures one frame; tests inject a fake grabber so the
+        # camera check never touches a real device (``06-testing-pytest.md``).
+        self._grabber_factory: Callable[[], CameraGrabber] = (
+            grabber_factory or MultiSourceGrabber
+        )
 
     # ------------------------------------------------------------------
     # State helpers
@@ -462,12 +763,45 @@ class SettingsLogic(BaseLogic):
         statement = select(ScaleConfig).order_by(ScaleConfig.id.asc()).limit(1)
         return session.scalars(statement).first()
 
+    def read_connection(self) -> ScaleConnection | None:
+        """Return the saved indicator port used to (re)start the scale reader.
+
+        ``None`` means "``scale_configs`` is still empty", so the caller keeps the
+        ``SCALE_*`` values of the ``.env`` file as the bootstrap fallback. The row
+        is projected onto a detached dataclass so no ORM instance escapes the
+        Logic layer (``.cline/rules/02-architecture-mvvc.md``).
+        """
+        return self._read(self._select_connection)
+
+    @staticmethod
+    def _select_connection(session: Session) -> ScaleConnection | None:
+        """Project ``scale_configs`` onto :class:`ScaleConnection`."""
+        config = SettingsLogic._select_config(session)
+        if config is None:
+            return None
+        return ScaleConnection(
+            com_port=(config.com_port or "").strip(),
+            baudrate=int(config.baudrate or 0),
+            data_bits=int(config.data_bits or DEFAULT_DATA_BITS),
+            parity=(config.parity or DEFAULT_PARITY).strip().upper(),
+            stop_bits=(config.stop_bits or DEFAULT_STOP_BITS).strip(),
+            flow_control=(
+                config.flow_control or DEFAULT_FLOW_CONTROL
+            ).strip().upper(),
+        )
+
     @staticmethod
     def _form_values_from(config: ScaleConfig) -> dict[str, str]:
         """Map a stored configuration onto the text form of the state."""
         return {
             FIELD_COM_PORT: config.com_port,
             FIELD_BAUDRATE: str(config.baudrate),
+            FIELD_DATA_BITS: str(config.data_bits),
+            FIELD_PARITY: (config.parity or DEFAULT_PARITY).strip().upper(),
+            FIELD_STOP_BITS: (config.stop_bits or DEFAULT_STOP_BITS).strip(),
+            FIELD_FLOW_CONTROL: (
+                config.flow_control or DEFAULT_FLOW_CONTROL
+            ).strip().upper(),
             FIELD_BASE_IMAGE_URL: config.base_image_url or "",
             FIELD_LOADCELL_COUNT: str(config.loadcell_count),
             FIELD_LOADCELL_CAPACITY_KG: format_decimal_text(
@@ -479,8 +813,6 @@ class SettingsLogic(BaseLogic):
             FIELD_MIN_NET_WEIGHT_KG: format_decimal_text(
                 config.min_net_weight_kg
             ),
-            FIELD_CCTV_IN_URL: config.cctv_in_url or "",
-            FIELD_CCTV_OUT_URL: config.cctv_out_url or "",
             FIELD_GATE_ENDPOINT_URL: config.gate_endpoint_url or "",
             FIELD_RFID_ANPR_ENDPOINT: config.rfid_anpr_endpoint or "",
         }
@@ -561,25 +893,32 @@ class SettingsLogic(BaseLogic):
             state.input_value(FIELD_COM_PORT)
         )
         values["baudrate"] = parse_baudrate(state.input_value(FIELD_BAUDRATE))
+        values["data_bits"] = parse_data_bits(state.input_value(FIELD_DATA_BITS))
+        values["parity"] = parse_parity(state.input_value(FIELD_PARITY))
+        values["stop_bits"] = parse_stop_bits(state.input_value(FIELD_STOP_BITS))
+        values["flow_control"] = parse_flow_control(
+            state.input_value(FIELD_FLOW_CONTROL)
+        )
+        validate_frame(values["data_bits"], values["stop_bits"])
         values["base_image_url"] = normalise_base_image_url(
             state.input_value(FIELD_BASE_IMAGE_URL)
         )
         for field, label in PLUGIN_URL_LABELS.items():
-            values[field] = normalise_endpoint_url(state.input_value(field), label)
+            values[field] = normalise_endpoint_url(
+                state.input_value(field), label
+            )
         toggles = state.toggle_values()
         self._validate_plugin_toggles(toggles, values)
         values.update(toggles)
         return values
 
-    @staticmethod
     def _validate_plugin_toggles(
+        self,
         toggles: dict[str, bool],
         values: dict[str, Any],
     ) -> None:
-        """Reject an enabled plugin that has no endpoint to talk to."""
-        if toggles[TOGGLE_CCTV_ENABLED] and not (
-            values[FIELD_CCTV_IN_URL] or values[FIELD_CCTV_OUT_URL]
-        ):
+        """Reject an enabled plugin that has no device or endpoint to talk to."""
+        if toggles[TOGGLE_CCTV_ENABLED] and not self._usable_camera_count():
             raise ValueError(ERROR_CCTV_URL_REQUIRED)
         if toggles[TOGGLE_GATE_ENABLED] and not values[FIELD_GATE_ENDPOINT_URL]:
             raise ValueError(ERROR_GATE_ENDPOINT_REQUIRED)
@@ -626,6 +965,10 @@ class SettingsLogic(BaseLogic):
             session.add(config)
         config.com_port = payload["com_port"]
         config.baudrate = payload["baudrate"]
+        config.data_bits = payload["data_bits"]
+        config.parity = payload["parity"]
+        config.stop_bits = payload["stop_bits"]
+        config.flow_control = payload["flow_control"]
         config.base_image_url = payload["base_image_url"]
         config.loadcell_count = payload["loadcell_count"]
         config.loadcell_capacity_kg = payload["loadcell_capacity_kg"]
@@ -641,7 +984,9 @@ class SettingsLogic(BaseLogic):
             user_id=user_id,
             action=ACTION_UPDATE_SETTINGS,
             details=(
-                f"Konfigurasi timbangan {config.com_port}@{config.baudrate}, "
+                f"Konfigurasi timbangan {config.com_port}@{config.baudrate} "
+                f"{config.data_bits}{config.parity}{config.stop_bits}, "
+                f"flow control {config.flow_control}, "
                 f"ambang batas valid {payload['valid_threshold_kg']} kg, "
                 f"plugin aktif: {self._active_plugin_label(payload) or '-'}."
             ),
@@ -661,6 +1006,307 @@ class SettingsLogic(BaseLogic):
         return ", ".join(
             label for toggle, label in labels.items() if payload.get(toggle)
         )
+
+    # ------------------------------------------------------------------
+    # Role based cameras (Task 5.5.2)
+    # ------------------------------------------------------------------
+    def load_cameras(self) -> list[CameraRow]:
+        """Read the ``cameras`` table and fill the camera list of the state."""
+        state = self._require_state()
+        rows = self._read(self._select_cameras)
+        state.load_cameras(rows)
+        return rows
+
+    def open_camera(self, camera_id: int | None) -> CameraRow | None:
+        """Open one stored camera in the editor form of the state."""
+        state = self._require_state()
+        state.select_camera(camera_id)
+        return state.selected_camera
+
+    def new_camera(self) -> None:
+        """Reset the camera editor to a blank ``Kamera Baru`` form."""
+        self._require_state().start_new_camera()
+
+    def _camera_payload(self) -> dict[str, Any]:
+        """Validate the camera form and return the persistable payload."""
+        state = self._require_state()
+        values = state.camera_values()
+        code = normalise_camera_code(values[FIELD_CAMERA_CODE])
+        name = normalise_camera_name(values[FIELD_CAMERA_NAME])
+        role = (values[FIELD_CAMERA_ROLE] or "").strip().upper()
+        if role not in CAMERA_ROLES:
+            raise ValueError(ERROR_CAMERA_ROLE_INVALID)
+        trigger = (values[FIELD_CAMERA_TRIGGER] or "").strip().upper()
+        if trigger not in CAMERA_TRIGGERS:
+            raise ValueError(ERROR_CAMERA_TRIGGER_INVALID)
+        source = normalise_camera_source(
+            values[FIELD_CAMERA_SOURCE],
+            f"Sumber gambar kamera {code}",
+        )
+        is_enabled = state.camera_flag("enabled")
+        if is_enabled and not source:
+            raise ValueError(ERROR_CAMERA_SOURCE_REQUIRED.format(code=code))
+        return {
+            "code": code,
+            "name": name,
+            "role": role,
+            "trigger": trigger,
+            "source": source,
+            "timeout_s": parse_camera_timeout_s(values[FIELD_CAMERA_TIMEOUT]),
+            "is_enabled": is_enabled,
+            "show_preview": state.camera_flag("preview"),
+        }
+
+    def _usable_camera_count(self) -> int:
+        """Return how many stored cameras are enabled with a filled source."""
+        return self._read(self._count_usable_cameras)
+
+    @staticmethod
+    def _count_usable_cameras(session: Session) -> int:
+        """Count the ``cameras`` rows the CCTV plugin can actually grab."""
+        statement = select(Camera.id).where(
+            Camera.is_enabled.is_(True),
+            Camera.source.is_not(None),
+            Camera.source != "",
+        )
+        return len(list(session.scalars(statement)))
+
+    @staticmethod
+    def _select_cameras(session: Session) -> list[CameraRow]:
+        """Read every ``cameras`` row ordered like the weighing screen."""
+        statement = select(Camera).order_by(
+            Camera.sort_order.asc(), Camera.code.asc()
+        )
+        return [
+            SettingsLogic._camera_row(camera)
+            for camera in session.scalars(statement)
+        ]
+
+    @staticmethod
+    def _camera_row(camera: Camera) -> CameraRow:
+        """Project one ORM camera onto the immutable :class:`CameraRow`."""
+        return CameraRow(
+            id=camera.id,
+            code=(camera.code or "").strip(),
+            name=(camera.name or "").strip(),
+            role=_enum_text(camera.role),
+            trigger=_enum_text(camera.trigger_stage),
+            source=(camera.source or "").strip(),
+            timeout_s=format_decimal_text(camera.timeout_s)
+            or DEFAULT_CAMERA_TIMEOUT_TEXT,
+            is_enabled=bool(camera.is_enabled),
+            show_preview=bool(camera.show_preview),
+        )
+
+    def save_camera(self, user_id: int | None = None) -> bool:
+        """Persist the camera form; return ``False`` when it is rejected."""
+        state = self._require_state()
+        self._clear_messages()
+        state.clear_camera_messages()
+        try:
+            payload = self._camera_payload()
+        except ValueError as exc:
+            self._set_error(str(exc))
+            return False
+        camera_id = state.selected_camera_id
+        saved_id = self._mutate(
+            lambda session: self._persist_camera(
+                session, payload, camera_id, user_id
+            )
+        )
+        if saved_id is None:
+            return False
+        self.load_cameras()
+        try:
+            state.select_camera(saved_id)
+        except ValueError:
+            state.start_new_camera()
+        self._set_success(SUCCESS_CAMERA_SAVED.format(code=payload["code"]))
+        logger.info("Kamera %s disimpan oleh user_id=%s", payload["code"], user_id)
+        return True
+
+    def _persist_camera(
+        self,
+        session: Session,
+        payload: dict[str, Any],
+        camera_id: int | None,
+        user_id: int | None,
+    ) -> int:
+        """Create or update one ``cameras`` row plus its audit entry."""
+        camera: Camera | None = None
+        if camera_id is not None:
+            camera = session.get(Camera, camera_id)
+            if camera is None:
+                raise ValueError(ERROR_CAMERA_NOT_FOUND)
+        excluded = camera.id if camera is not None else 0
+        duplicate = session.scalars(
+            select(Camera).where(
+                Camera.code == payload["code"], Camera.id != excluded
+            )
+        ).first()
+        if duplicate is not None:
+            raise ValueError(
+                ERROR_CAMERA_CODE_TAKEN.format(code=payload["code"])
+            )
+        conflict = session.scalars(
+            select(Camera).where(
+                Camera.role == payload["role"], Camera.id != excluded
+            )
+        ).first()
+        if conflict is not None:
+            raise ValueError(
+                ERROR_CAMERA_ROLE_TAKEN.format(
+                    label=CAMERA_ROLE_LABELS.get(
+                        payload["role"], payload["role"]
+                    ),
+                    code=conflict.code,
+                )
+            )
+        if camera is None:
+            camera = Camera()
+            camera.sort_order = self._next_sort_order(session)
+            session.add(camera)
+        camera.code = payload["code"]
+        camera.name = payload["name"]
+        camera.role = CameraRole(payload["role"])
+        camera.trigger_stage = CameraTrigger(payload["trigger"])
+        camera.source = payload["source"]
+        camera.timeout_s = payload["timeout_s"]
+        camera.is_enabled = bool(payload["is_enabled"])
+        camera.show_preview = bool(payload["show_preview"])
+        session.flush()
+        _insert_audit(
+            session,
+            user_id=user_id,
+            action=ACTION_SAVE_CAMERA,
+            details=(
+                f"Kamera {camera.code} ({_enum_text(camera.role)}) disimpan: "
+                f"sumber {camera.source or '-'}, pemicu "
+                f"{_enum_text(camera.trigger_stage)}, batas waktu "
+                f"{format_decimal_text(camera.timeout_s)} s, aktif "
+                f"{'ya' if camera.is_enabled else 'tidak'}."
+            ),
+            target_table=AUDIT_TARGET_CAMERA,
+            target_id=camera.id,
+        )
+        return camera.id
+
+    @staticmethod
+    def _next_sort_order(session: Session) -> int:
+        """Return ``max(sort_order) + 1`` so a new camera lands at the end."""
+        highest = session.scalars(
+            select(Camera.sort_order)
+            .order_by(Camera.sort_order.desc())
+            .limit(1)
+        ).first()
+        return int(highest or 0) + 1
+
+    def delete_camera(self, user_id: int | None = None) -> bool:
+        """Delete the selected camera; return ``False`` when it is rejected."""
+        state = self._require_state()
+        self._clear_messages()
+        state.clear_camera_messages()
+        camera_id = state.selected_camera_id
+        if camera_id is None:
+            self._set_error(ERROR_CAMERA_NOT_FOUND)
+            return False
+        removed = self._mutate(
+            lambda session: self._delete_camera_row(session, camera_id, user_id)
+        )
+        if removed is None:
+            return False
+        self.load_cameras()
+        state.start_new_camera()
+        self._set_success(SUCCESS_CAMERA_DELETED.format(code=removed))
+        logger.info("Kamera %s dihapus oleh user_id=%s", removed, user_id)
+        return True
+
+    @staticmethod
+    def _delete_camera_row(
+        session: Session, camera_id: int, user_id: int | None
+    ) -> str:
+        """Delete one ``cameras`` row and record the audit entry."""
+        camera = session.get(Camera, camera_id)
+        if camera is None:
+            raise ValueError(ERROR_CAMERA_NOT_FOUND)
+        code = camera.code
+        _insert_audit(
+            session,
+            user_id=user_id,
+            action=ACTION_DELETE_CAMERA,
+            details=(
+                f"Kamera {code} ({_enum_text(camera.role)}) dihapus dari "
+                f"konfigurasi stasiun timbang."
+            ),
+            target_table=AUDIT_TARGET_CAMERA,
+            target_id=camera.id,
+        )
+        session.delete(camera)
+        session.flush()
+        return code
+
+    async def test_camera_connection(self) -> bool:
+        """Grab one frame from the camera in the form (``Uji Koneksi``).
+
+        The check uses the **unsaved** form values, so an administrator can
+        verify a source before storing it. The frame goes through
+        :class:`~hardware.plugins.cctv_plugin.CctvPlugin`, which already wraps
+        the blocking grab into ``asyncio.to_thread`` and applies the per camera
+        timeout; a dead camera therefore only fills ``camera_test_message`` and
+        never blocks the Flet event loop (``03-flet-ui.md``).
+        """
+        state = self._require_state()
+        self._clear_messages()
+        state.clear_camera_messages()
+        try:
+            payload = self._camera_payload()
+            if not payload["source"]:
+                raise ValueError(
+                    ERROR_CAMERA_SOURCE_REQUIRED.format(code=payload["code"])
+                )
+        except ValueError as exc:
+            self._set_error(str(exc))
+            return False
+        timeout_s = float(payload["timeout_s"])
+        spec = CameraSpec(
+            code=payload["code"],
+            role=payload["role"],
+            name=payload["name"],
+            source=payload["source"] or "",
+            trigger_stage=payload["trigger"],
+            is_enabled=True,
+            timeout_s=timeout_s,
+        )
+        plugin = CctvPlugin(
+            enabled=True,
+            cameras=[spec],
+            timeout_s=timeout_s,
+            grabber=self._grabber_factory(),
+        )
+        state.is_camera_busy = True
+        started = time.monotonic()
+        try:
+            payload_bytes = await plugin.snapshot_bytes(STAGE_IN, spec.role)
+        except (PluginError, OSError) as exc:
+            message = ERROR_CAMERA_TEST.format(
+                code=spec.code, reason=str(exc).strip()
+            )
+            logger.warning("Uji koneksi kamera %s gagal: %s", spec.code, exc)
+            state.set_camera_test(False, message)
+            self._set_error(message)
+            return False
+        finally:
+            plugin.stop()
+            state.is_camera_busy = False
+        message = SUCCESS_CAMERA_TEST.format(
+            code=spec.code,
+            size=len(payload_bytes) / 1024,
+            elapsed=time.monotonic() - started,
+        )
+        state.set_camera_test(True, message)
+        self._set_success(message)
+        logger.info("Uji koneksi kamera %s berhasil", spec.code)
+        return True
 
     # ------------------------------------------------------------------
     # File > Export Backup Data

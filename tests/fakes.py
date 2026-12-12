@@ -26,6 +26,7 @@ from typing import Any
 
 from core.permissions import ROLE_ADMIN, ROLE_OPERATOR
 from hardware.plugins.base import ACTION_OPEN_GATE, PluginOutcome
+from hardware.plugins.camera_spec import CAMERA_ROLE_PLATE, CameraSpec
 from hardware.serial_reader import ScaleReading
 from modules.auth.auth_state import AuthState, OperatorOption
 from modules.dashboard.dashboard_state import (
@@ -39,8 +40,8 @@ from modules.dashboard.dashboard_state import (
     PluginStatus,
     is_open_weighing_shortcut,
 )
-from modules.settings.settings_logic import BackupResult
-from modules.settings.settings_state import SettingsState
+from modules.settings.settings_logic import BackupResult, ScaleConnection
+from modules.settings.settings_state import CameraRow, SettingsState
 from modules.weighing.weighing_logic import compute_preview
 from modules.weighing.weighing_state import (
     FLOW_IN,
@@ -58,6 +59,10 @@ PASSWORD = "Rahasia#2026"
 SETTINGS_FORM: dict[str, str] = {
     "com_port": "COM3",
     "baudrate": "9600",
+    "data_bits": "8",
+    "parity": "N",
+    "stop_bits": "1",
+    "flow_control": "NONE",
     "base_image_url": "D:/timbang/images",
     "loadcell_count": "4",
     "loadcell_capacity_kg": "50000.00",
@@ -154,6 +159,8 @@ class FakeWindow:
 class FakePage:
     """Minimal ``ft.Page`` replacement used by the coordinator tests."""
 
+    LONG_RUNNING_TASKS: frozenset[str] = frozenset({"_poll_scale_loop"})
+
     def __init__(self) -> None:
         self.controls: list[Any] = []
         self.window = FakeWindow()
@@ -182,6 +189,8 @@ class FakePage:
     ) -> None:
         name = getattr(handler, "__name__", repr(handler))
         self.tasks.append(name)
+        if name in self.LONG_RUNNING_TASKS:
+            return
         asyncio.run(handler(*args))
 
     @property
@@ -398,9 +407,25 @@ class StubSettingsLogic:
         self.save_error: Exception | None = None
         self.backup_error: Exception | None = None
         self.password_error: Exception | None = None
+        self.connection_error: Exception | None = None
+        self.connection_calls = 0
+        self.connection_result: ScaleConnection | None = None
         self.save_result = True
         self.password_result = True
         self.backup_result: BackupResult | None = None
+        # --- role based cameras (Task 5.5.2) ----------------------------
+        self.cameras: list[CameraRow] = []
+        self.camera_load_calls = 0
+        self.camera_load_error: Exception | None = None
+        self.save_camera_calls: list[int | None] = []
+        self.save_camera_error: Exception | None = None
+        self.save_camera_result = True
+        self.delete_camera_calls: list[int | None] = []
+        self.delete_camera_error: Exception | None = None
+        self.delete_camera_result = True
+        self.test_camera_calls = 0
+        self.test_camera_error: Exception | None = None
+        self.test_camera_result = True
 
     def load_config(self) -> None:
         """Pretend to read ``scale_configs`` and fill the form."""
@@ -424,6 +449,13 @@ class StubSettingsLogic:
         if self.save_result:
             self.state.success_message = "Pengaturan timbangan berhasil disimpan."
         return self.save_result
+
+    def read_connection(self) -> ScaleConnection | None:
+        """Return the scripted ``scale_configs`` connection (``None`` = ``.env``)."""
+        self.connection_calls += 1
+        if self.connection_error is not None:
+            raise self.connection_error
+        return self.connection_result
 
     def export_backup(
         self,
@@ -465,6 +497,59 @@ class StubSettingsLogic:
         self.state.password_success_message = "Password berhasil diganti."
         return True
 
+    # ------------------------------------------------------------------
+    # Role based camera editor (Task 5.5.2)
+    # ------------------------------------------------------------------
+    def load_cameras(self) -> list[CameraRow]:
+        """Publish the scripted ``cameras`` rows on the state."""
+        self.camera_load_calls += 1
+        if self.camera_load_error is not None:
+            raise self.camera_load_error
+        self.state.load_cameras(list(self.cameras))
+        return list(self.cameras)
+
+    def open_camera(self, camera_id: int | None) -> CameraRow | None:
+        """Open one scripted camera in the editor form."""
+        self.state.select_camera(camera_id)
+        return self.state.selected_camera
+
+    def new_camera(self) -> None:
+        """Reset the editor to a blank ``Kamera Baru`` form."""
+        self.state.start_new_camera()
+
+    def save_camera(self, user_id: int | None = None) -> bool:
+        """Record the save request and publish a scripted outcome."""
+        self.save_camera_calls.append(user_id)
+        if self.save_camera_error is not None:
+            raise self.save_camera_error
+        if not self.save_camera_result:
+            self.state.error_message = "Kode kamera CAM-PLAT sudah dipakai."
+            return False
+        self.state.success_message = "Kamera CAM-PLAT berhasil disimpan."
+        return True
+
+    def delete_camera(self, user_id: int | None = None) -> bool:
+        """Record the delete request and publish a scripted outcome."""
+        self.delete_camera_calls.append(user_id)
+        if self.delete_camera_error is not None:
+            raise self.delete_camera_error
+        if not self.delete_camera_result:
+            self.state.error_message = "Kamera yang dipilih tidak ditemukan."
+            return False
+        self.state.success_message = "Kamera CAM-PLAT berhasil dihapus."
+        return True
+
+    async def test_camera_connection(self) -> bool:
+        """Return the scripted ``Uji Koneksi`` outcome."""
+        self.test_camera_calls += 1
+        if self.test_camera_error is not None:
+            raise self.test_camera_error
+        if self.test_camera_result:
+            self.state.set_camera_test(True, "Koneksi kamera CAM-PLAT berhasil.")
+        else:
+            self.state.set_camera_test(False, "Koneksi kamera CAM-PLAT gagal.")
+        return self.test_camera_result
+
 
 class RecordingPage(FakePage):
     """``FakePage`` that records async tasks but never blocks on long loops.
@@ -474,7 +559,9 @@ class RecordingPage(FakePage):
     the long running tasks are only recorded.
     """
 
-    LONG_RUNNING_TASKS = frozenset({"_live_loop", "_poll_scale_loop"})
+    LONG_RUNNING_TASKS = frozenset(
+        {"_live_loop", "_camera_loop", "_poll_scale_loop"}
+    )
 
     def run_task(
         self,
@@ -563,7 +650,10 @@ class StubWeighingLogic:
         self.plugin_config_calls = 0
         self.plugin_config: dict[str, object] = {}
         self.plugin_config_error: Exception | None = None
-        self.snapshot_calls: list[tuple[Any, Any, str]] = []
+        self.camera_specs: tuple[CameraSpec, ...] = ()
+        self.camera_specs_calls = 0
+        self.camera_specs_error: Exception | None = None
+        self.snapshot_calls: list[tuple[Any, dict[str, str], str]] = []
         self.snapshot_error: Exception | None = None
         self.ticket_no = "WB-20261208-0001"
         self.voided_ticket_no = "WB-20261208-0002"
@@ -748,18 +838,26 @@ class StubWeighingLogic:
             raise self.plugin_config_error
         return dict(self.plugin_config)
 
-    def attach_cctv_snapshot(
+    def read_camera_specs(self) -> tuple[CameraSpec, ...]:
+        """Return the scripted ``cameras`` rows of the station."""
+        self.camera_specs_calls += 1
+        if self.camera_specs_error is not None:
+            raise self.camera_specs_error
+        return tuple(self.camera_specs)
+
+    def attach_snapshots(
         self,
         ticket_no: Any = None,
-        relative_path: Any = None,
+        paths: Any = None,
         *,
         stage: str = "IN",
-    ) -> str | None:
-        """Pretend to store the relative CCTV path of ``stage``."""
-        self.snapshot_calls.append((ticket_no, relative_path, stage))
+    ) -> dict[str, str]:
+        """Pretend to store the relative CCTV paths of ``stage``."""
+        batch = {str(role): str(path) for role, path in (paths or {}).items()}
+        self.snapshot_calls.append((ticket_no, batch, stage))
         if self.snapshot_error is not None:
             raise self.snapshot_error
-        return str(relative_path or "")
+        return batch
 
 
 class StubPluginManager:
@@ -767,6 +865,8 @@ class StubPluginManager:
 
     def __init__(self) -> None:
         self.configs: list[dict[str, object]] = []
+        self.cameras: list[tuple[CameraSpec, ...]] = []
+        self.stage_queries: list[str] = []
         self.active: tuple[str, ...] = ()
         self.started = 0
         self.stopped = 0
@@ -774,6 +874,7 @@ class StubPluginManager:
         self.gates: list[dict[str, Any]] = []
         self.detections = 0
         self.snapshot_path = "2026/12/WB-20261208-0001_B1234XY_in.jpg"
+        self.snapshot_paths: dict[str, str] | None = None
         self.snapshot_error: Exception | None = None
         self.gate_success = True
         self.gate_skipped = True
@@ -781,12 +882,23 @@ class StubPluginManager:
         self.detected_plate = ""
         self.detect_error: Exception | None = None
         self.last_detected_for = ""
+        self.previews: list[dict[str, str]] = []
+        self.preview_bytes = b"\xff\xd8\xff\xe0preview-frame"
+        self.preview_role_bytes: dict[str, bytes] = {}
+        self.preview_error: Exception | None = None
+        self.preview_role_errors: dict[str, Exception] = {}
         self.start_error: Exception | None = None
         self.stop_error: Exception | None = None
 
-    def apply_config(self, config: Any) -> tuple[str, ...]:
-        """Record the plugin columns read from ``scale_configs``."""
+    def apply_config(
+        self,
+        config: Any,
+        *,
+        cameras: Any = None,
+    ) -> tuple[str, ...]:
+        """Record the plugin columns and the ``cameras`` rows."""
         self.configs.append(dict(config or {}))
+        self.cameras.append(tuple(cameras or ()))
         return self.active
 
     def start(self) -> tuple[str, ...]:
@@ -802,14 +914,24 @@ class StubPluginManager:
             raise self.stop_error
         self.stopped += 1
 
-    async def capture_snapshot(
+    def cameras_for_stage(self, stage: str) -> tuple[CameraSpec, ...]:
+        """Return the scripted usable cameras that fire at ``stage``."""
+        self.stage_queries.append(stage)
+        specs = self.cameras[-1] if self.cameras else ()
+        return tuple(
+            spec
+            for spec in specs
+            if spec.is_usable and spec.handles_stage(stage)
+        )
+
+    async def capture_snapshots(
         self,
         *,
-        stage: str = "",
+        stage: str,
         ticket_no: str = "",
         plate_number: str = "",
-    ) -> str:
-        """Return the scripted relative snapshot path (``""`` when disabled)."""
+    ) -> dict[str, str]:
+        """Return the scripted ``{role: relative path}`` snapshot batch."""
         self.snapshots.append(
             {
                 "stage": stage,
@@ -819,7 +941,24 @@ class StubPluginManager:
         )
         if self.snapshot_error is not None:
             raise self.snapshot_error
-        return self.snapshot_path
+        if self.snapshot_paths is not None:
+            return {role: path for role, path in self.snapshot_paths.items() if path}
+        roles = [spec.role for spec in self.cameras_for_stage(stage)]
+        if not self.snapshot_path:
+            return {}
+        return {
+            role: self.snapshot_path for role in (roles or [CAMERA_ROLE_PLATE])
+        }
+
+    async def preview_frame(self, *, stage: str = "", role: str = "") -> bytes:
+        """Return the scripted preview frame of ``role`` (``b""`` when off)."""
+        self.previews.append({"stage": stage, "role": role})
+        role_error = self.preview_role_errors.get(role)
+        if role_error is not None:
+            raise role_error
+        if self.preview_error is not None:
+            raise self.preview_error
+        return self.preview_role_bytes.get(role, self.preview_bytes)
 
     async def open_gate(
         self,
