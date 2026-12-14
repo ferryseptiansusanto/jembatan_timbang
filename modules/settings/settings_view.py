@@ -46,19 +46,28 @@ from modules.settings.settings_state import (
     FIELD_PARITY,
     FIELD_RFID_ANPR_ENDPOINT,
     FIELD_STOP_BITS,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_PIN,
+    FIELD_USER_ROLE,
+    FIELD_USER_USERNAME,
     FLOW_CONTROL_OPTIONS,
     PARITY_OPTIONS,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
     PLUGIN_TOGGLES,
+    ROLE_OPTIONS,
     STOP_BITS_OPTIONS,
     TOGGLE_CCTV_ENABLED,
     TOGGLE_GATE_ENABLED,
     TOGGLE_RFID_ANPR_ENABLED,
     UNCONFIGURED_CAMERA_SOURCE,
+    USER_SECRET_FIELDS,
     CameraRow,
     SettingsState,
+    UserRow,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a circular import
@@ -195,6 +204,40 @@ CAMERA_TEXT_SPECS: Final[tuple[tuple[str, str, str, str], ...]] = (
     (FIELD_CAMERA_NAME, "Nama Kamera", "Kamera Nomor Polisi", "BADGE"),
     (FIELD_CAMERA_SOURCE, "Sumber Gambar", "webcam:0 | rtsp://...", "LINK"),
     (FIELD_CAMERA_TIMEOUT, "Batas Waktu Potret (detik)", "5.00", "TIMER"),
+)
+
+# --- Manajemen User (Task 5.6.1) ---------------------------------------------
+USER_SECTION_TITLE: Final = "Manajemen User"
+USER_SECTION_SUBTITLE: Final = (
+    "Tambah akun operator, supervisor, atau administrator. Akun tidak pernah "
+    "dihapus permanen: menonaktifkannya menjaga jejak audit tiket tetap utuh."
+)
+USER_LIST_EMPTY: Final = (
+    "Belum ada akun pengguna. Klik User Baru untuk menambah akun."
+)
+USER_NOTE: Final = (
+    "Password dan PIN hanya disimpan sebagai digest; biarkan kosong saat "
+    "mengubah akun untuk mempertahankan nilai lama. PIN enam digit dipakai "
+    "untuk otorisasi pembatalan tiket dan koreksi berat."
+)
+USER_NEW_LABEL: Final = "User Baru"
+USER_SAVE_LABEL: Final = "Simpan User"
+USER_SAVING_LABEL: Final = "Menyimpan..."
+USER_DEACTIVATE_LABEL: Final = "Nonaktifkan"
+USER_ACTIVATE_LABEL: Final = "Aktifkan"
+USER_ACTIVE_SWITCH_LABEL: Final = "Akun aktif"
+USER_COLUMN_TITLES: Final[tuple[str, ...]] = (
+    "Username",
+    "Nama Lengkap",
+    "Peran",
+    "Status",
+)
+USER_TEXT_SPECS: Final[tuple[tuple[str, str, str, str], ...]] = (
+    (FIELD_USER_USERNAME, "Username", "operator1", "PERSON"),
+    (FIELD_USER_FULL_NAME, "Nama Lengkap", "Nama lengkap pengguna", "BADGE"),
+    (FIELD_USER_PASSWORD, "Password", "Minimal 8 karakter", "LOCK"),
+    (FIELD_USER_CONFIRM, "Konfirmasi Password", "Ulangi password", "LOCK"),
+    (FIELD_USER_PIN, "PIN Otorisasi", "6 digit angka", "LOCK"),
 )
 
 NUMERIC_FIELDS: Final[frozenset[str]] = frozenset(
@@ -401,6 +444,79 @@ class SettingsView:
             visible=False,
         )
 
+        # --- User management (Task 5.6.1) --------------------------------
+        self._user_fields: dict[str, ft.TextField] = {}
+        for name, label, hint, icon_name in USER_TEXT_SPECS:
+            is_secret = name in USER_SECRET_FIELDS
+            self._user_fields[name] = ft.TextField(
+                label=label,
+                hint_text=hint,
+                border=ft.OutlineInputBorder(),
+                prefix_icon=getattr(ft.Icons, icon_name),
+                password=is_secret,
+                can_reveal_password=is_secret,
+                on_change=lambda event, field=name: self._handle_user_change(
+                    field
+                ),
+                expand=True,
+            )
+        self._user_role = ft.Dropdown(
+            label="Peran",
+            options=[
+                ft.DropdownOption(key=value, text=text)
+                for value, text in ROLE_OPTIONS
+            ],
+            border=ft.OutlineInputBorder(),
+            on_select=lambda event: self._handle_user_change(FIELD_USER_ROLE),
+            width=220,
+        )
+        self._user_active_switch = ft.Switch(
+            label=USER_ACTIVE_SWITCH_LABEL,
+            value=True,
+            on_change=lambda event: self._handle_user_active(),
+        )
+        self._user_table = ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text(title, weight=ft.FontWeight.BOLD))
+                for title in USER_COLUMN_TITLES
+            ],
+            rows=[],
+            heading_row_color=theme.HIGHLIGHT_BACKGROUND_COLOR,
+            column_spacing=theme.SPACING_LG,
+        )
+        self._user_empty_text = ft.Text(
+            USER_LIST_EMPTY,
+            size=theme.FONT_SIZE_CAPTION,
+            color=theme.MUTED_TEXT_COLOR,
+            visible=True,
+        )
+        self._user_title = ft.Text(
+            "",
+            size=theme.FONT_SIZE_BODY,
+            weight=ft.FontWeight.BOLD,
+        )
+        self._user_new_button = ft.Button(
+            content=USER_NEW_LABEL,
+            icon=ft.Icons.PERSON_ADD,
+            on_click=self._handle_user_new,
+        )
+        self._user_save_button = ft.Button(
+            content=USER_SAVE_LABEL,
+            icon=ft.Icons.SAVE,
+            on_click=self._handle_user_save,
+        )
+        self._user_toggle_button = ft.Button(
+            content=USER_DEACTIVATE_LABEL,
+            icon=ft.Icons.BLOCK,
+            on_click=self._handle_user_toggle,
+        )
+        self._user_progress = ft.ProgressRing(
+            width=16,
+            height=16,
+            stroke_width=2,
+            visible=False,
+        )
+
         self._save_button = ft.Button(
             content=SAVE_LABEL,
             icon=ft.Icons.SAVE,
@@ -601,6 +717,50 @@ class SettingsView:
         """``Uji Koneksi`` button."""
         return self._camera_test_button
 
+    def user_field(self, name: str) -> ft.TextField:
+        """Return one user editor text field by state field name."""
+        return self._user_fields[name]
+
+    @property
+    def user_role_dropdown(self) -> ft.Dropdown:
+        """The ``Peran`` dropdown of the user editor."""
+        return self._user_role
+
+    @property
+    def user_active_switch(self) -> ft.Switch:
+        """The ``Akun aktif`` switch of the user editor."""
+        return self._user_active_switch
+
+    @property
+    def user_table(self) -> ft.DataTable:
+        """The selectable list of stored accounts."""
+        return self._user_table
+
+    @property
+    def user_empty_text(self) -> ft.Text:
+        """Hint shown while no account is registered."""
+        return self._user_empty_text
+
+    @property
+    def user_title(self) -> ft.Text:
+        """Header of the user form (``Pengguna Baru`` or the username)."""
+        return self._user_title
+
+    @property
+    def user_new_button(self) -> ft.Button:
+        """``User Baru`` button."""
+        return self._user_new_button
+
+    @property
+    def user_save_button(self) -> ft.Button:
+        """``Simpan User`` button."""
+        return self._user_save_button
+
+    @property
+    def user_toggle_button(self) -> ft.Button:
+        """``Nonaktifkan`` / ``Aktifkan`` button."""
+        return self._user_toggle_button
+
     @property
     def baudrate_dropdown(self) -> ft.Dropdown:
         """The baudrate selector."""
@@ -670,6 +830,7 @@ class SettingsView:
                     self._build_storage_section(),
                     self._build_plugin_section(),
                     self._build_camera_section(),
+                    self._build_user_section(),
                     self._build_actions(),
                 ],
                 spacing=theme.SPACING_MD,
@@ -1009,6 +1170,74 @@ class SettingsView:
             ),
         )
 
+    def _build_user_section(self) -> ft.Control:
+        """User list plus the add/edit/deactivate editor (Task 5.6.1)."""
+        return self._build_card(
+            USER_SECTION_TITLE,
+            USER_SECTION_SUBTITLE,
+            [
+                self._user_table,
+                self._user_empty_text,
+                ft.Row(controls=[self._user_new_button], spacing=theme.SPACING_SM),
+                ft.Divider(),
+                self._user_title,
+                ft.Row(
+                    controls=[
+                        self._user_fields[FIELD_USER_USERNAME],
+                        self._user_fields[FIELD_USER_FULL_NAME],
+                    ],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                ),
+                ft.Row(
+                    controls=[
+                        self._user_fields[FIELD_USER_PASSWORD],
+                        self._user_fields[FIELD_USER_CONFIRM],
+                    ],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                ),
+                ft.Row(
+                    controls=[
+                        self._user_fields[FIELD_USER_PIN],
+                        self._user_role,
+                        self._user_active_switch,
+                    ],
+                    spacing=theme.SPACING_MD,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.Text(
+                    USER_NOTE,
+                    size=theme.FONT_SIZE_CAPTION,
+                    color=theme.MUTED_TEXT_COLOR,
+                ),
+                ft.Row(
+                    controls=[
+                        self._user_save_button,
+                        self._user_toggle_button,
+                        self._user_progress,
+                    ],
+                    spacing=theme.SPACING_SM,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ],
+        )
+
+    def _build_user_row(self, user: UserRow) -> ft.DataRow:
+        """Build one selectable ``DataRow`` of the account list."""
+        return ft.DataRow(
+            cells=[
+                ft.DataCell(ft.Text(user.username)),
+                ft.DataCell(ft.Text(user.full_name)),
+                ft.DataCell(ft.Text(user.role_label)),
+                ft.DataCell(ft.Text(user.status_label)),
+            ],
+            selected=user.id == self.state.selected_user_id,
+            on_select_change=lambda event, user_id=user.id: (
+                self._handle_user_select(user_id)
+            ),
+        )
+
     def _build_actions(self) -> ft.Control:
         """Save / reload buttons plus the busy indicator."""
         return ft.Row(
@@ -1044,6 +1273,7 @@ class SettingsView:
                 continue
             field.disabled = state.is_busy or not state.toggle_value(toggle)
         self._refresh_camera_editor()
+        self._refresh_user_editor()
         self._save_button.disabled = not state.can_save
         self._reload_button.disabled = state.is_busy
         self._save_button.content = SAVING_LABEL if state.is_saving else SAVE_LABEL
@@ -1102,6 +1332,40 @@ class SettingsView:
         self._camera_test_text.color = (
             theme.SUCCESS_COLOR if state.camera_test_ok else theme.DANGER_COLOR
         )
+
+    def _refresh_user_editor(self) -> None:
+        """Repaint the account list, form, and status toggle."""
+        state = self.state
+        self._user_table.rows = [
+            self._build_user_row(user) for user in state.users
+        ]
+        self._user_empty_text.visible = not state.has_users
+        self._user_title.value = state.user_title
+        self._user_title.color = (
+            theme.BRAND_SEED_COLOR
+            if state.selected_user is not None
+            else theme.MUTED_TEXT_COLOR
+        )
+        for name, field in self._user_fields.items():
+            field.value = state.user_value(name)
+            field.disabled = state.is_user_busy
+        self._user_role.value = state.user_role
+        self._user_role.disabled = state.is_user_busy
+        self._user_active_switch.value = state.user_active
+        self._user_active_switch.disabled = state.is_user_busy
+        self._user_new_button.disabled = state.is_user_busy
+        self._user_save_button.disabled = not state.can_save_user
+        self._user_save_button.content = (
+            USER_SAVING_LABEL if state.is_user_busy else USER_SAVE_LABEL
+        )
+        self._user_toggle_button.disabled = not state.can_toggle_user
+        selected = state.selected_user
+        self._user_toggle_button.content = (
+            USER_ACTIVATE_LABEL
+            if selected is not None and not selected.is_active
+            else USER_DEACTIVATE_LABEL
+        )
+        self._user_progress.visible = state.is_user_busy
 
     # ------------------------------------------------------------------
     # Ganti Password dialog
@@ -1219,6 +1483,33 @@ class SettingsView:
     def _handle_camera_test(self, event: object | None = None) -> None:
         """Delegate the ``Uji Koneksi`` click to the coordinator."""
         self.coordinator.test_camera_connection()
+
+    def _handle_user_change(self, name: str) -> None:
+        """Delegate one user form edit to the coordinator."""
+        if name == FIELD_USER_ROLE:
+            self.coordinator.update_user_input(name, self._user_role.value)
+            return
+        self.coordinator.update_user_input(name, self._user_fields[name].value)
+
+    def _handle_user_active(self) -> None:
+        """Delegate the ``Akun aktif`` switch of the editor."""
+        self.coordinator.update_user_active(self._user_active_switch.value)
+
+    def _handle_user_select(self, user_id: int) -> None:
+        """Delegate an account list selection to the coordinator."""
+        self.coordinator.select_user(user_id)
+
+    def _handle_user_new(self, event: object | None = None) -> None:
+        """Delegate the ``User Baru`` click to the coordinator."""
+        self.coordinator.new_user()
+
+    def _handle_user_save(self, event: object | None = None) -> None:
+        """Delegate the ``Simpan User`` click to the coordinator."""
+        self.coordinator.save_user()
+
+    def _handle_user_toggle(self, event: object | None = None) -> None:
+        """Delegate the ``Nonaktifkan``/``Aktifkan`` click."""
+        self.coordinator.toggle_user_active()
 
     def _handle_password_change(self, name: str) -> None:
         """Delegate a password dialog edit to the coordinator."""

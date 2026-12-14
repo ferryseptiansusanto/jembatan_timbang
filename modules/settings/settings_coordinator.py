@@ -7,7 +7,10 @@ Responsibilities (``.cline/rules/02-architecture-mvvc.md``):
   thread never freezes (``03-flet-ui.md``),
 * update :class:`modules.settings.settings_state.SettingsState` and repaint,
 * own the two new ``File`` menu actions: ``Ganti Password`` and
-  ``Export Backup Data`` (``20-1-app-blueprint.md``).
+  ``Export Backup Data`` (``20-1-app-blueprint.md``),
+* drive the account editor (Task 5.6.1): hashing runs in a worker thread and the
+  signed in account id/role travel with every save/toggle call so the last
+  active Administrator can never be locked out.
 """
 
 from __future__ import annotations
@@ -75,6 +78,18 @@ CAMERA_DELETE_FAILED_MESSAGE: Final = (
 CAMERA_TEST_FAILED_MESSAGE: Final = (
     "Uji koneksi kamera gagal dijalankan. Periksa sumber gambar dan jaringan."
 )
+USER_LOAD_FAILED_MESSAGE: Final = (
+    "Daftar pengguna gagal dimuat dari database. Periksa koneksi server."
+)
+USER_SAVE_FAILED_MESSAGE: Final = (
+    "Data pengguna gagal disimpan. Periksa username, password, dan PIN."
+)
+USER_TOGGLE_FAILED_MESSAGE: Final = (
+    "Status akun gagal diubah. Muat ulang daftar pengguna lalu coba lagi."
+)
+USER_SELECT_REQUIRED_MESSAGE: Final = (
+    "Pilih salah satu pengguna pada daftar terlebih dahulu."
+)
 
 
 class SettingsCoordinator:
@@ -107,6 +122,11 @@ class SettingsCoordinator:
     def current_user_id(self) -> int | None:
         """Id of the signed in account (``None`` before login)."""
         return self.app.state.user_id
+
+    @property
+    def current_role(self) -> str:
+        """Role of the signed in account (``""`` before login)."""
+        return str(getattr(self.app.state, "user_role", "") or "")
 
     # ------------------------------------------------------------------
     # Settings screen
@@ -147,6 +167,16 @@ class SettingsCoordinator:
             )
         except Exception:  # noqa: BLE001 - the UI must never crash
             logger.exception("Kesalahan tak terduga saat memuat daftar kamera")
+        try:
+            await asyncio.to_thread(self.logic.load_users)
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Daftar pengguna gagal dimuat: %s", exc.__class__.__name__
+            )
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception(
+                "Kesalahan tak terduga saat memuat daftar pengguna"
+            )
         self._refresh_ui()
 
     def reload_settings(self) -> None:
@@ -351,6 +381,136 @@ class SettingsCoordinator:
             self.state.error_message = CAMERA_TEST_FAILED_MESSAGE
         finally:
             self.state.is_camera_busy = False
+        self._refresh_ui()
+
+    # ------------------------------------------------------------------
+    # User management (Task 5.6.1)
+    # ------------------------------------------------------------------
+    def load_users(self) -> None:
+        """Reload the ``users`` table in a worker thread."""
+        self._run_background(self.perform_load_users)
+
+    async def perform_load_users(self) -> None:
+        """Read every account without blocking the Flet thread."""
+        try:
+            await asyncio.to_thread(self.logic.load_users)
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Daftar pengguna gagal dimuat: %s", exc.__class__.__name__
+            )
+            self.state.error_message = str(exc) or USER_LOAD_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception(
+                "Kesalahan tak terduga saat memuat daftar pengguna"
+            )
+            self.state.error_message = USER_LOAD_FAILED_MESSAGE
+        self._refresh_ui()
+
+    def select_user(self, user_id: int) -> None:
+        """Open one stored account in the editor form."""
+        if self.state.is_user_busy:
+            return
+        try:
+            self.logic.open_user(user_id)
+        except ValueError:
+            logger.warning("Pengguna id=%s tidak ditemukan", user_id)
+            return
+        self._refresh_ui()
+
+    def new_user(self) -> None:
+        """Reset the editor to a blank ``Pengguna Baru`` form."""
+        if self.state.is_user_busy:
+            return
+        self.logic.new_user()
+        self._refresh_ui()
+
+    def update_user_input(self, name: str, value: str | None) -> None:
+        """Store one user form edit (no database access)."""
+        try:
+            self.state.set_user_input(name, value)
+        except ValueError:
+            logger.warning("Kolom pengguna tidak dikenal: %s", name)
+            return
+        self._refresh_ui()
+
+    def update_user_active(self, enabled: bool) -> None:
+        """Store the ``Aktif`` switch of the user editor."""
+        self.state.set_user_active(enabled)
+        self._refresh_ui()
+
+    def save_user(self) -> None:
+        """Persist the user form in a worker thread."""
+        if self.state.is_user_busy:
+            return
+        self.state.is_user_busy = True
+        self.state.clear_messages()
+        self._refresh_ui()
+        self._run_background(self.perform_save_user)
+
+    async def perform_save_user(self) -> None:
+        """Run ``SettingsLogic.save_user`` without blocking the UI."""
+        saved = False
+        try:
+            saved = bool(
+                await asyncio.to_thread(
+                    self.logic.save_user,
+                    self.current_user_id,
+                    actor_role=self.current_role,
+                )
+            )
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning("Akun gagal disimpan: %s", exc.__class__.__name__)
+            self.state.error_message = str(exc) or USER_SAVE_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception("Kesalahan tak terduga saat menyimpan akun")
+            self.state.error_message = USER_SAVE_FAILED_MESSAGE
+        finally:
+            self.state.is_user_busy = False
+        if saved:
+            await self.perform_load_users()
+            return
+        self._refresh_ui()
+
+    def toggle_user_active(self) -> None:
+        """Activate/deactivate the selected account in a worker thread."""
+        if self.state.is_user_busy:
+            return
+        if self.state.selected_user_id is None:
+            self.state.error_message = USER_SELECT_REQUIRED_MESSAGE
+            self._refresh_ui()
+            return
+        self.state.is_user_busy = True
+        self.state.clear_messages()
+        self._refresh_ui()
+        self._run_background(self.perform_toggle_user)
+
+    async def perform_toggle_user(self) -> None:
+        """Run ``SettingsLogic.toggle_user_active`` off the UI thread."""
+        toggled = False
+        try:
+            toggled = bool(
+                await asyncio.to_thread(
+                    self.logic.toggle_user_active,
+                    self.state.selected_user_id,
+                    actor_id=self.current_user_id,
+                    actor_role=self.current_role,
+                )
+            )
+        except (WeighbridgeError, ValueError) as exc:
+            logger.warning(
+                "Status akun gagal diubah: %s", exc.__class__.__name__
+            )
+            self.state.error_message = str(exc) or USER_TOGGLE_FAILED_MESSAGE
+        except Exception:  # noqa: BLE001 - the UI must never crash
+            logger.exception(
+                "Kesalahan tak terduga saat mengubah status akun"
+            )
+            self.state.error_message = USER_TOGGLE_FAILED_MESSAGE
+        finally:
+            self.state.is_user_busy = False
+        if toggled:
+            await self.perform_load_users()
+            return
         self._refresh_ui()
 
     # ------------------------------------------------------------------

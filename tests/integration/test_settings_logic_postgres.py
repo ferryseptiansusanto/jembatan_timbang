@@ -21,11 +21,25 @@ from models.master import ScaleConfig
 from models.transaction import AuditLog
 from modules.settings.settings_logic import (
     ACTION_CHANGE_PASSWORD,
+    ACTION_CREATE_USER,
+    ACTION_DISABLE_USER,
     ACTION_EXPORT_BACKUP,
     ACTION_UPDATE_SETTINGS,
+    AUDIT_TARGET_USER,
     SettingsLogic,
 )
-from modules.settings.settings_state import FIELD_COM_PORT, SettingsState
+from modules.settings.settings_state import (
+    FIELD_COM_PORT,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_PIN,
+    FIELD_USER_ROLE,
+    FIELD_USER_USERNAME,
+    ROLE_ADMIN,
+    ROLE_OPERATOR,
+    SettingsState,
+)
 from tests.fakes import SETTINGS_FORM
 
 PASSWORD = "Rahasia#2026"
@@ -149,3 +163,109 @@ def test_change_password_round_trip(
         select(AuditLog).where(AuditLog.action == ACTION_CHANGE_PASSWORD)
     ).all()
     assert logs and logs[0].target_table == "users"
+
+
+# ---------------------------------------------------------------------------
+# User management (Task 5.6.1)
+# ---------------------------------------------------------------------------
+def _fill_new_user(settings_state: SettingsState, username: str) -> None:
+    """Fill the user editor with a valid new operator."""
+    settings_state.set_user_input(FIELD_USER_USERNAME, username)
+    settings_state.set_user_input(FIELD_USER_FULL_NAME, "Operator Baru")
+    settings_state.set_user_input(FIELD_USER_ROLE, ROLE_OPERATOR)
+    settings_state.set_user_input(FIELD_USER_PASSWORD, "Operator#2026")
+    settings_state.set_user_input(FIELD_USER_CONFIRM, "Operator#2026")
+    settings_state.set_user_input(FIELD_USER_PIN, "654321")
+    settings_state.set_user_active(True)
+
+
+def test_save_user_persists_the_account_and_the_audit(
+    settings_logic: SettingsLogic,
+    settings_state: SettingsState,
+    db_session: Session,
+    admin_user: User,
+    fast_hashing: int,
+) -> None:
+    username = f"operator_{fast_hashing}"
+    _fill_new_user(settings_state, username)
+
+    assert (
+        settings_logic.save_user(admin_user.id, actor_role=ROLE_ADMIN) is True
+    ), settings_state.error_message
+
+    account = db_session.scalars(
+        select(User).where(User.username == username)
+    ).one()
+    assert account.role.value == ROLE_OPERATOR
+    assert account.is_active is True
+    assert account.verify_password("Operator#2026") is True
+    assert account.verify_pin("654321") is True
+    assert settings_state.selected_user_id == account.id
+    log = db_session.scalars(
+        select(AuditLog).where(AuditLog.action == ACTION_CREATE_USER)
+    ).one()
+    assert log.target_table == AUDIT_TARGET_USER
+    assert log.target_id == account.id
+
+
+def test_save_user_translates_the_unique_username_constraint(
+    settings_logic: SettingsLogic,
+    settings_state: SettingsState,
+    db_session: Session,
+    admin_user: User,
+    fast_hashing: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Bypass the friendly pre-check so the database constraint itself fires,
+    # exactly like two clients saving the same login name concurrently.
+    monkeypatch.setattr(
+        SettingsLogic,
+        "_ensure_username_is_free",
+        staticmethod(lambda *args, **kwargs: None),
+    )
+    username = f"duplikat_{fast_hashing}"
+    duplicate = User(
+        username=username,
+        full_name="Duplikat",
+        role=UserRole.OPERATOR,
+        is_active=True,
+    )
+    duplicate.set_password(PASSWORD)
+    duplicate.set_pin("123456")
+    db_session.add(duplicate)
+    db_session.flush()
+    _fill_new_user(settings_state, username)
+
+    assert settings_logic.save_user(admin_user.id) is False
+
+    assert "Data gagal disimpan" in settings_state.error_message
+
+
+def test_toggle_user_active_persists_the_status_and_the_audit(
+    settings_logic: SettingsLogic,
+    settings_state: SettingsState,
+    db_session: Session,
+    admin_user: User,
+    fast_hashing: int,
+) -> None:
+    username = f"operator_toggle_{fast_hashing}"
+    _fill_new_user(settings_state, username)
+    assert settings_logic.save_user(admin_user.id) is True
+    account = db_session.scalars(
+        select(User).where(User.username == username)
+    ).one()
+
+    assert (
+        settings_logic.toggle_user_active(
+            account.id, actor_id=admin_user.id, actor_role=ROLE_ADMIN
+        )
+        is True
+    )
+
+    db_session.refresh(account)
+    assert account.is_active is False
+    log = db_session.scalars(
+        select(AuditLog).where(AuditLog.action == ACTION_DISABLE_USER)
+    ).one()
+    assert log.target_id == account.id
+    assert log.user_id == admin_user.id

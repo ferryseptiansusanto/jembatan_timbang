@@ -18,7 +18,10 @@ nor ``sqlalchemy`` (``.cline/rules/02-architecture-mvvc.md``). It stores:
 * the role based camera editor (Task 5.5.2): the ``cameras`` rows projected onto
   :class:`CameraRow` plus the edit form of the selected camera (``PLATE``,
   ``LOAD``, or ``DO``). The camera sources replace the fixed
-  ``cctv_in_url``/``cctv_out_url`` pair of Task 4.1.1.
+  ``cctv_in_url``/``cctv_out_url`` pair of Task 4.1.1,
+* the user management editor (Task 5.6.1): the ``users`` rows projected onto
+  :class:`UserRow` plus the add/edit form. Deactivating an account replaces a
+  hard delete so the tickets and the audit trail keep their owner.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ __all__ = [
     "CameraRow",
     "DATA_BITS_OPTIONS",
     "DEFAULT_CAMERA_TIMEOUT_TEXT",
+    "DEFAULT_USER_ROLE",
     "EMPTY_VALUE_DISPLAY",
     "FIELD_BASE_IMAGE_URL",
     "FIELD_BAUDRATE",
@@ -71,6 +75,13 @@ __all__ = [
     "FIELD_PARITY",
     "FIELD_RFID_ANPR_ENDPOINT",
     "FIELD_STOP_BITS",
+    "FIELD_USER_ACTIVE",
+    "FIELD_USER_CONFIRM",
+    "FIELD_USER_FULL_NAME",
+    "FIELD_USER_PASSWORD",
+    "FIELD_USER_PIN",
+    "FIELD_USER_ROLE",
+    "FIELD_USER_USERNAME",
     "FLOW_CONTROL_OPTIONS",
     "FORM_FIELDS",
     "PARITY_OPTIONS",
@@ -80,12 +91,23 @@ __all__ = [
     "PASSWORD_FIELD_NEW",
     "PLUGIN_TOGGLES",
     "PLUGIN_URL_FIELDS",
+    "ROLE_ADMIN",
+    "ROLE_LABELS",
+    "ROLE_OPERATOR",
+    "ROLE_OPTIONS",
+    "ROLE_SUPERVISOR",
     "STOP_BITS_OPTIONS",
     "SettingsState",
     "TOGGLE_CCTV_ENABLED",
     "TOGGLE_GATE_ENABLED",
     "TOGGLE_RFID_ANPR_ENABLED",
     "UNCONFIGURED_CAMERA_SOURCE",
+    "USER_ACTIVE_LABEL",
+    "USER_FORM_FIELDS",
+    "USER_INACTIVE_LABEL",
+    "USER_SECRET_FIELDS",
+    "USER_TEXT_FIELDS",
+    "UserRow",
 ]
 
 # --- Editable form fields ----------------------------------------------------
@@ -171,6 +193,46 @@ CAMERA_TRIGGER_LABELS: Final[dict[str, str]] = {
 
 DEFAULT_CAMERA_TIMEOUT_TEXT: Final = "5.00"
 UNCONFIGURED_CAMERA_SOURCE: Final = "Belum dikonfigurasi"
+
+# --- User management editor (Task 5.6.1) ------------------------------------
+# Names match the ``users`` columns one to one. The password, confirmation, and
+# PIN fields are write only: leaving them blank on edit keeps the stored digest.
+FIELD_USER_USERNAME: Final = "username"
+FIELD_USER_FULL_NAME: Final = "full_name"
+FIELD_USER_ROLE: Final = "role"
+FIELD_USER_PASSWORD: Final = "password"
+FIELD_USER_CONFIRM: Final = "confirm_password"
+FIELD_USER_PIN: Final = "pin"
+FIELD_USER_ACTIVE: Final = "active"
+
+USER_TEXT_FIELDS: Final[tuple[str, ...]] = (
+    FIELD_USER_USERNAME,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_PIN,
+)
+USER_SECRET_FIELDS: Final[frozenset[str]] = frozenset(
+    {FIELD_USER_PASSWORD, FIELD_USER_CONFIRM, FIELD_USER_PIN}
+)
+USER_FORM_FIELDS: Final[tuple[str, ...]] = (
+    *USER_TEXT_FIELDS,
+    FIELD_USER_ROLE,
+)
+
+ROLE_ADMIN: Final = "ADMIN"
+ROLE_SUPERVISOR: Final = "SUPERVISOR"
+ROLE_OPERATOR: Final = "OPERATOR"
+ROLE_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
+    (ROLE_ADMIN, "Administrator"),
+    (ROLE_SUPERVISOR, "Supervisor"),
+    (ROLE_OPERATOR, "Operator"),
+)
+ROLE_LABELS: Final[dict[str, str]] = dict(ROLE_OPTIONS)
+DEFAULT_USER_ROLE: Final = ROLE_OPERATOR
+
+USER_ACTIVE_LABEL: Final = "Aktif"
+USER_INACTIVE_LABEL: Final = "Nonaktif"
 
 
 # Names match the ``scale_configs`` boolean columns one to one.
@@ -291,6 +353,37 @@ class CameraRow:
         return f"{self.role_label} \u00b7 {self.trigger_label}"
 
 
+@dataclass(frozen=True, slots=True)
+class UserRow:
+    """Detached projection of one ``users`` row for the Settings screen.
+
+    The View and the Coordinator never hold a live ORM instance
+    (``.cline/rules/02-architecture-mvvc.md``); the Logic layer copies the
+    columns of interest into this frozen dataclass.
+    """
+
+    id: int
+    username: str
+    full_name: str
+    role: str
+    is_active: bool = True
+
+    @property
+    def role_label(self) -> str:
+        """Indonesian label of the authorisation role."""
+        return ROLE_LABELS.get(self.role, self.role)
+
+    @property
+    def status_label(self) -> str:
+        """``Aktif`` or ``Nonaktif`` label of the account."""
+        return USER_ACTIVE_LABEL if self.is_active else USER_INACTIVE_LABEL
+
+    @property
+    def summary(self) -> str:
+        """One line description shown in the user list."""
+        return f"{self.role_label} \u00b7 {self.status_label}"
+
+
 @dataclass(slots=True)
 class SettingsState:
     """Everything the Settings screen and the password dialog need to render."""
@@ -352,6 +445,18 @@ class SettingsState:
     confirm_password_input: str = ""
     password_error_message: str = ""
     password_success_message: str = ""
+
+    # --- user management editor (Task 5.6.1) --------------------------------
+    users: list[UserRow] = field(default_factory=list)
+    selected_user_id: int | None = None
+    user_username: str = ""
+    user_full_name: str = ""
+    user_role: str = DEFAULT_USER_ROLE
+    user_password: str = ""
+    user_confirm_password: str = ""
+    user_pin: str = ""
+    user_active: bool = True
+    is_user_busy: bool = False
 
     # ------------------------------------------------------------------
     # Derived values
@@ -612,6 +717,141 @@ class SettingsState:
         """Publish the outcome of the ``Uji Koneksi`` camera check."""
         self.camera_test_ok = bool(ok)
         self.camera_test_message = message
+
+    # ------------------------------------------------------------------
+    # User management derived values (Task 5.6.1)
+    # ------------------------------------------------------------------
+    @property
+    def has_users(self) -> bool:
+        """``True`` when at least one account row is stored."""
+        return bool(self.users)
+
+    @property
+    def user_count(self) -> int:
+        """Number of stored accounts (active and inactive)."""
+        return len(self.users)
+
+    @property
+    def active_user_count(self) -> int:
+        """Number of accounts that may still sign in."""
+        return sum(1 for row in self.users if row.is_active)
+
+    @property
+    def selected_user(self) -> UserRow | None:
+        """The account currently opened in the editor (``None`` = new user)."""
+        return self.user_by_id(self.selected_user_id)
+
+    @property
+    def is_editing_user(self) -> bool:
+        """``True`` when the form edits a stored account."""
+        return self.selected_user_id is not None
+
+    @property
+    def user_title(self) -> str:
+        """Heading of the user form (``Pengguna Baru`` or ``Ubah <username>``)."""
+        selected = self.selected_user
+        if selected is None:
+            return "Pengguna Baru"
+        return f"Ubah {selected.username}"
+
+    @property
+    def can_save_user(self) -> bool:
+        """``True`` when the user form may be submitted."""
+        if self.is_user_busy:
+            return False
+        if not self.user_username.strip() or not self.user_full_name.strip():
+            return False
+        if self.user_role not in ROLE_LABELS:
+            return False
+        if not self.is_editing_user:
+            if not self.user_password.strip():
+                return False
+            if not self.user_confirm_password.strip():
+                return False
+            return bool(self.user_pin.strip())
+        # Editing: a blank password pair keeps the stored digest, a filled one
+        # needs both fields so the confirmation can be compared.
+        if self.user_password.strip() or self.user_confirm_password.strip():
+            return bool(
+                self.user_password.strip() and self.user_confirm_password.strip()
+            )
+        return True
+
+    @property
+    def can_toggle_user(self) -> bool:
+        """``True`` when a stored account is selected to activate/deactivate."""
+        return not self.is_user_busy and self.selected_user_id is not None
+
+    def user_by_id(self, user_id: int | None) -> UserRow | None:
+        """Return the stored account with ``user_id`` (``None`` when absent)."""
+        if user_id is None:
+            return None
+        for row in self.users:
+            if row.id == user_id:
+                return row
+        return None
+
+    # ------------------------------------------------------------------
+    # User management commands (Task 5.6.1)
+    # ------------------------------------------------------------------
+    def load_users(self, rows: Iterable[UserRow]) -> None:
+        """Replace the stored accounts with the freshly read ``users`` rows."""
+        self.users = list(rows)
+        if self.selected_user_id is not None:
+            if self.selected_user is None:
+                self.start_new_user()
+
+    def select_user(self, user_id: int | None) -> None:
+        """Open one stored account in the editor form."""
+        if user_id is None:
+            self.start_new_user()
+            return
+        row = self.user_by_id(user_id)
+        if row is None:
+            raise ValueError(
+                "Pengguna tidak ditemukan. Muat ulang daftar pengguna."
+            )
+        self.selected_user_id = row.id
+        self.user_username = row.username
+        self.user_full_name = row.full_name
+        self.user_role = row.role
+        self.user_active = row.is_active
+        self.clear_user_secrets()
+
+    def start_new_user(self) -> None:
+        """Empty the user form so a new account can be registered."""
+        self.selected_user_id = None
+        self.user_username = ""
+        self.user_full_name = ""
+        self.user_role = DEFAULT_USER_ROLE
+        self.user_active = True
+        self.clear_user_secrets()
+
+    def set_user_input(self, name: str, value: str | None) -> None:
+        """Store one user form input; ``name`` must be a known user field."""
+        if name not in USER_FORM_FIELDS:
+            raise ValueError(f"Kolom pengguna tidak dikenal: {name}.")
+        setattr(self, f"user_{name}", value or "")
+
+    def user_value(self, name: str) -> str:
+        """Return the raw text of one user form field."""
+        if name not in USER_FORM_FIELDS:
+            raise ValueError(f"Kolom pengguna tidak dikenal: {name}.")
+        return getattr(self, f"user_{name}")
+
+    def user_values(self) -> dict[str, str]:
+        """Every user form field as a ``{name: raw text}`` mapping."""
+        return {name: self.user_value(name) for name in USER_FORM_FIELDS}
+
+    def set_user_active(self, enabled: bool) -> None:
+        """Store the ``Aktif`` switch of the user editor."""
+        self.user_active = bool(enabled)
+
+    def clear_user_secrets(self) -> None:
+        """Wipe the write only password, confirmation, and PIN fields."""
+        self.user_password = ""
+        self.user_confirm_password = ""
+        self.user_pin = ""
 
     def set_thresholds(
         self,

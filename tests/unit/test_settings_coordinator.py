@@ -35,6 +35,10 @@ from modules.settings.settings_coordinator import (
     PASSWORD_SUCCESS_TITLE,
     RESTART_FAILED_MESSAGE,
     SAVE_FAILED_MESSAGE,
+    USER_LOAD_FAILED_MESSAGE,
+    USER_SAVE_FAILED_MESSAGE,
+    USER_SELECT_REQUIRED_MESSAGE,
+    USER_TOGGLE_FAILED_MESSAGE,
     SettingsCoordinator,
 )
 from modules.settings.settings_logic import ScaleConnection
@@ -45,11 +49,14 @@ from modules.settings.settings_state import (
     FIELD_CAMERA_CODE,
     FIELD_CAMERA_ENABLED,
     FIELD_COM_PORT,
+    FIELD_USER_FULL_NAME,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
+    ROLE_OPERATOR,
     CameraRow,
     SettingsState,
+    UserRow,
 )
 from tests.fakes import StubSettingsLogic
 
@@ -946,4 +953,278 @@ def test_test_camera_connection_is_ignored_while_busy(
     settings_coordinator.test_camera_connection()
 
     assert stub_settings_logic.test_camera_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# User management (Task 5.6.1)
+# ---------------------------------------------------------------------------
+def _user_row(
+    user_id: int = 1,
+    *,
+    username: str = "operator1",
+    is_active: bool = True,
+) -> UserRow:
+    """Detached ``users`` row shared by the account cases."""
+    return UserRow(
+        id=user_id,
+        username=username,
+        full_name=f"Pengguna {username}",
+        role=ROLE_OPERATOR,
+        is_active=is_active,
+    )
+
+
+def test_open_settings_loads_the_user_list_as_well(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.users = [_user_row(), _user_row(2, username="operator2")]
+    settings_coordinator.start()
+    _sign_in(settings_coordinator)
+
+    settings_coordinator.app.open_menu(permissions.MENU_SETTINGS)
+
+    assert settings_state.user_count == 2
+    assert settings_state.active_user_count == 2
+    assert stub_settings_logic.user_load_calls == 1
+    assert settings_state.user_title == "Pengguna Baru"
+
+
+def test_load_users_reports_a_database_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.user_load_error = DatabaseError("Server putus.")
+
+    settings_coordinator.load_users()
+
+    assert settings_state.error_message == "Server putus."
+    assert settings_state.is_user_busy is False
+
+
+def test_load_users_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.user_load_error = RuntimeError("boom")
+
+    settings_coordinator.load_users()
+
+    assert settings_state.error_message == USER_LOAD_FAILED_MESSAGE
+
+
+def test_select_user_opens_the_row_and_ignores_unknown_ids(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.users = [_user_row()]
+    settings_coordinator.load_users()
+
+    settings_coordinator.select_user(99)
+
+    assert settings_state.selected_user_id is None
+
+    settings_coordinator.select_user(1)
+
+    assert settings_state.selected_user_id == 1
+    assert settings_state.user_title == "Ubah operator1"
+
+    settings_state.is_user_busy = True
+    settings_coordinator.select_user(1)
+
+    assert settings_state.selected_user_id == 1
+
+
+def test_new_user_resets_the_editor(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.users = [_user_row()]
+    settings_coordinator.load_users()
+    settings_coordinator.select_user(1)
+
+    settings_coordinator.new_user()
+
+    assert settings_state.selected_user_id is None
+    assert settings_state.user_username == ""
+    assert settings_state.user_title == "Pengguna Baru"
+
+
+def test_update_user_input_and_active_store_the_form(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+) -> None:
+    settings_coordinator.update_user_input(
+        FIELD_USER_FULL_NAME, "Operator Satu"
+    )
+    settings_coordinator.update_user_active(False)
+
+    assert settings_state.user_full_name == "Operator Satu"
+    assert settings_state.user_active is False
+
+    settings_coordinator.update_user_input("email", "operator@example.com")
+
+    assert settings_state.user_full_name == "Operator Satu"
+
+
+def test_save_user_passes_the_signed_in_actor_and_reloads(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    _sign_in(settings_coordinator, user_id=21)
+    stub_settings_logic.users = [_user_row()]
+
+    settings_coordinator.save_user()
+
+    assert stub_settings_logic.save_user_calls == [
+        (21, permissions.ROLE_ADMIN)
+    ]
+    assert stub_settings_logic.user_load_calls == 1
+    assert settings_state.is_user_busy is False
+    assert settings_state.success_message
+    assert settings_state.error_message == ""
+
+
+def test_save_user_keeps_the_logic_rejection_message(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.save_user_result = False
+
+    settings_coordinator.save_user()
+
+    assert settings_state.error_message == (
+        "Username admin sudah dipakai akun lain."
+    )
+    assert stub_settings_logic.user_load_calls == 0
+    assert settings_state.is_user_busy is False
+
+
+def test_save_user_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.save_user_error = RuntimeError("boom")
+
+    settings_coordinator.save_user()
+
+    assert settings_state.error_message == USER_SAVE_FAILED_MESSAGE
+    assert settings_state.is_user_busy is False
+
+
+def test_toggle_user_requires_a_selection(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    settings_coordinator.toggle_user_active()
+
+    assert settings_state.error_message == USER_SELECT_REQUIRED_MESSAGE
+    assert stub_settings_logic.toggle_user_calls == []
+
+
+def test_toggle_user_passes_the_selected_row_and_actor(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    _sign_in(settings_coordinator, user_id=21)
+    stub_settings_logic.users = [_user_row()]
+    settings_coordinator.load_users()
+    settings_coordinator.select_user(1)
+
+    settings_coordinator.toggle_user_active()
+
+    assert stub_settings_logic.toggle_user_calls == [
+        (1, 21, permissions.ROLE_ADMIN)
+    ]
+    assert settings_state.success_message
+    assert settings_state.is_user_busy is False
+
+
+def test_toggle_user_reports_a_database_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.users = [_user_row()]
+    settings_coordinator.load_users()
+    settings_coordinator.select_user(1)
+    stub_settings_logic.toggle_user_error = DatabaseError("Server putus.")
+
+    settings_coordinator.toggle_user_active()
+
+    assert settings_state.error_message == "Server putus."
+    assert settings_state.is_user_busy is False
+
+
+def test_save_user_keeps_a_domain_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.save_user_error = ValueError(
+        "Username admin sudah dipakai akun lain."
+    )
+
+    settings_coordinator.save_user()
+
+    assert settings_state.error_message == (
+        "Username admin sudah dipakai akun lain."
+    )
+    assert settings_state.is_user_busy is False
+
+
+def test_toggle_user_translates_an_unexpected_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.users = [_user_row()]
+    settings_coordinator.load_users()
+    settings_coordinator.select_user(1)
+    stub_settings_logic.toggle_user_error = RuntimeError("boom")
+
+    settings_coordinator.toggle_user_active()
+
+    assert settings_state.error_message == USER_TOGGLE_FAILED_MESSAGE
+
+
+def test_toggle_user_keeps_a_domain_error(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    stub_settings_logic.users = [_user_row()]
+    settings_coordinator.load_users()
+    settings_coordinator.select_user(1)
+    message = "Anda tidak dapat menonaktifkan akun yang sedang dipakai."
+    stub_settings_logic.toggle_user_error = ValueError(message)
+
+    settings_coordinator.toggle_user_active()
+
+    assert settings_state.error_message == message
+    assert settings_state.is_user_busy is False
+
+
+def test_save_and_toggle_user_are_ignored_while_busy(
+    settings_coordinator: SettingsCoordinator,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    settings_state.is_user_busy = True
+
+    settings_coordinator.save_user()
+    settings_coordinator.toggle_user_active()
+
+    assert stub_settings_logic.save_user_calls == []
+    assert stub_settings_logic.toggle_user_calls == []
 

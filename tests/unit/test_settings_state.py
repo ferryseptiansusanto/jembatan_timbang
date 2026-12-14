@@ -30,14 +30,26 @@ from modules.settings.settings_state import (
     FIELD_COM_PORT,
     FIELD_LOADCELL_CAPACITY_KG,
     FIELD_LOADCELL_COUNT,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_PIN,
+    FIELD_USER_ROLE,
+    FIELD_USER_USERNAME,
     FORM_FIELDS,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
     PASSWORD_FIELDS,
+    ROLE_OPERATOR,
+    ROLE_SUPERVISOR,
     UNCONFIGURED_CAMERA_SOURCE,
+    USER_ACTIVE_LABEL,
+    USER_FORM_FIELDS,
+    USER_INACTIVE_LABEL,
     CameraRow,
     SettingsState,
+    UserRow,
 )
 
 
@@ -427,4 +439,165 @@ def test_active_camera_count_counts_only_ready_cameras(
     assert settings_state.has_cameras is True
     assert settings_state.camera_count == 3
     assert settings_state.active_camera_count == 1
+
+
+# ---------------------------------------------------------------------------
+# User management editor (Task 5.6.1)
+# ---------------------------------------------------------------------------
+def _user_row(
+    user_id: int = 1,
+    *,
+    username: str = "operator1",
+    role: str = ROLE_OPERATOR,
+    is_active: bool = True,
+) -> UserRow:
+    """Build one detached account projection for the state cases."""
+    return UserRow(
+        id=user_id,
+        username=username,
+        full_name=f"Pengguna {username}",
+        role=role,
+        is_active=is_active,
+    )
+
+
+def test_user_row_projects_the_indonesian_labels() -> None:
+    active = _user_row(role=ROLE_SUPERVISOR)
+    inactive = _user_row(2, username="operator2", is_active=False)
+
+    assert active.role_label == "Supervisor"
+    assert active.status_label == USER_ACTIVE_LABEL
+    assert active.summary == "Supervisor \u00b7 Aktif"
+    assert inactive.status_label == USER_INACTIVE_LABEL
+    assert inactive.summary == "Operator \u00b7 Nonaktif"
+
+
+def test_new_user_form_starts_as_a_blank_operator(
+    settings_state: SettingsState,
+) -> None:
+    assert settings_state.has_users is False
+    assert settings_state.selected_user is None
+    assert settings_state.is_editing_user is False
+    assert settings_state.user_title == "Pengguna Baru"
+    assert settings_state.user_role == ROLE_OPERATOR
+    assert settings_state.user_active is True
+    expected = {name: "" for name in USER_FORM_FIELDS}
+    expected[FIELD_USER_ROLE] = ROLE_OPERATOR
+    assert settings_state.user_values() == expected
+    assert settings_state.can_save_user is False
+    assert settings_state.can_toggle_user is False
+
+
+def test_user_form_round_trips_text_and_switch(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.set_user_input(FIELD_USER_USERNAME, "Operator.Satu")
+    settings_state.set_user_input(FIELD_USER_FULL_NAME, None)
+    settings_state.set_user_input(FIELD_USER_ROLE, ROLE_SUPERVISOR)
+    settings_state.set_user_input(FIELD_USER_PIN, "123456")
+    settings_state.set_user_active(False)
+
+    assert settings_state.user_value(FIELD_USER_USERNAME) == "Operator.Satu"
+    assert settings_state.user_value(FIELD_USER_FULL_NAME) == ""
+    assert settings_state.user_role == ROLE_SUPERVISOR
+    assert settings_state.user_pin == "123456"
+    assert settings_state.user_active is False
+    assert settings_state.user_values()[FIELD_USER_PIN] == "123456"
+
+
+def test_user_form_helpers_reject_unknown_fields(
+    settings_state: SettingsState,
+) -> None:
+    with pytest.raises(ValueError):
+        settings_state.set_user_input("email", "operator@example.com")
+
+    with pytest.raises(ValueError):
+        settings_state.user_value("email")
+
+
+def test_select_user_copies_the_row_and_clears_the_secrets(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_users([_user_row(role=ROLE_SUPERVISOR, is_active=False)])
+    settings_state.set_user_input(FIELD_USER_PASSWORD, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_CONFIRM, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_PIN, "123456")
+
+    settings_state.select_user(1)
+
+    assert settings_state.user_title == "Ubah operator1"
+    assert settings_state.user_username == "operator1"
+    assert settings_state.user_role == ROLE_SUPERVISOR
+    assert settings_state.user_active is False
+    assert settings_state.user_password == ""
+    assert settings_state.user_confirm_password == ""
+    assert settings_state.user_pin == ""
+    assert settings_state.is_editing_user is True
+    assert settings_state.can_save_user is True
+    assert settings_state.can_toggle_user is True
+
+
+def test_load_users_resets_a_vanished_selection(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_users([_user_row(), _user_row(2, username="operator2")])
+    settings_state.select_user(2)
+
+    settings_state.load_users([_user_row()])
+
+    assert settings_state.selected_user_id is None
+    assert settings_state.user_title == "Pengguna Baru"
+
+    settings_state.select_user(1)
+    settings_state.select_user(None)
+
+    assert settings_state.selected_user_id is None
+    assert settings_state.user_username == ""
+
+    settings_state.load_users(
+        [_user_row(), _user_row(2, username="operator2", is_active=False)]
+    )
+
+    assert settings_state.user_count == 2
+    assert settings_state.active_user_count == 1
+
+
+def test_user_submit_guards_follow_the_form(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.set_user_input(FIELD_USER_USERNAME, "operator1")
+    settings_state.set_user_input(FIELD_USER_FULL_NAME, "Operator Satu")
+
+    assert settings_state.can_save_user is False
+
+    settings_state.set_user_input(FIELD_USER_PASSWORD, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_CONFIRM, "Rahasia#2026")
+
+    assert settings_state.can_save_user is False
+
+    settings_state.set_user_input(FIELD_USER_PIN, "123456")
+
+    assert settings_state.can_save_user is True
+
+    settings_state.set_user_input(FIELD_USER_ROLE, "MANAGER")
+
+    assert settings_state.can_save_user is False
+
+    settings_state.set_user_input(FIELD_USER_ROLE, ROLE_OPERATOR)
+    settings_state.set_user_input(FIELD_USER_CONFIRM, "")
+
+    assert settings_state.can_save_user is False
+
+
+def test_user_busy_flag_disables_the_editor(
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_users([_user_row()])
+    settings_state.select_user(1)
+
+    settings_state.is_user_busy = True
+
+    assert settings_state.can_save_user is False
+    assert settings_state.can_toggle_user is False
+
 

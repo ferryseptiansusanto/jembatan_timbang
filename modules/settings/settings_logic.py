@@ -14,6 +14,10 @@ Scope (``20-1-app-blueprint.md``, Task T1.2.1):
 * manage the role based cameras (Task 5.5.2): ``PLATE``, ``LOAD``, and ``DO``
   rows of the ``cameras`` table, each with its own source, trigger stage, and
   timeout, plus a headless ``Uji Koneksi`` snapshot test,
+* manage the accounts of the ``users`` table (Task 5.6.1): create/update,
+  activate/deactivate (soft delete), password and PIN resets, a unique
+  lowercase login name, and the guards that keep the signed in account and the
+  last active Administrator usable,
 * compute the two layer tolerance figures with ``Decimal`` only::
 
       margin_error  = loadcell_count * loadcell_capacity_kg * error_percent / 100
@@ -46,7 +50,7 @@ from pathlib import Path
 from typing import Any, Final
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from core import security
@@ -57,7 +61,7 @@ from hardware.plugins.base import STAGE_IN
 from hardware.plugins.camera_source import CameraGrabber, MultiSourceGrabber
 from hardware.plugins.camera_spec import CameraSpec
 from hardware.plugins.cctv_plugin import CctvPlugin
-from models.auth import User
+from models.auth import User, UserRole
 from models.base import Base
 from models.master import (
     DEFAULT_BAUDRATE,
@@ -108,12 +112,22 @@ from modules.settings.settings_state import (
     FIELD_PARITY,
     FIELD_RFID_ANPR_ENDPOINT,
     FIELD_STOP_BITS,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_PIN,
+    FIELD_USER_ROLE,
+    FIELD_USER_USERNAME,
     PLUGIN_TOGGLES,
+    ROLE_ADMIN,
+    ROLE_LABELS,
+    ROLE_SUPERVISOR,
     TOGGLE_CCTV_ENABLED,
     TOGGLE_GATE_ENABLED,
     TOGGLE_RFID_ANPR_ENABLED,
     CameraRow,
     SettingsState,
+    UserRow,
 )
 
 
@@ -121,10 +135,14 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "ACTION_CHANGE_PASSWORD",
+    "ACTION_CREATE_USER",
     "ACTION_DELETE_CAMERA",
+    "ACTION_DISABLE_USER",
+    "ACTION_ENABLE_USER",
     "ACTION_EXPORT_BACKUP",
     "ACTION_SAVE_CAMERA",
     "ACTION_UPDATE_SETTINGS",
+    "ACTION_UPDATE_USER",
     "ALLOWED_BAUDRATES",
     "ALLOWED_DATA_BITS",
     "ALLOWED_FLOW_CONTROLS",
@@ -147,6 +165,8 @@ __all__ = [
     "normalise_camera_source",
     "normalise_com_port",
     "normalise_endpoint_url",
+    "normalise_user_full_name",
+    "normalise_username",
     "parse_amount",
     "parse_baudrate",
     "parse_camera_timeout_s",
@@ -157,6 +177,8 @@ __all__ = [
     "parse_stop_bits",
     "slugify",
     "validate_frame",
+    "validate_user_password",
+    "validate_user_pin",
 ]
 
 # --- Audit trail -------------------------------------------------------------
@@ -165,6 +187,10 @@ ACTION_EXPORT_BACKUP: Final = "EXPORT_BACKUP"
 ACTION_CHANGE_PASSWORD: Final = "CHANGE_PASSWORD"
 ACTION_SAVE_CAMERA: Final = "SAVE_CAMERA"
 ACTION_DELETE_CAMERA: Final = "DELETE_CAMERA"
+ACTION_CREATE_USER: Final = "CREATE_USER"
+ACTION_UPDATE_USER: Final = "UPDATE_USER"
+ACTION_DISABLE_USER: Final = "DISABLE_USER"
+ACTION_ENABLE_USER: Final = "ENABLE_USER"
 AUDIT_TARGET_TABLE: Final = "scale_configs"
 AUDIT_TARGET_USER: Final = "users"
 AUDIT_TARGET_CAMERA: Final = "cameras"
@@ -217,6 +243,12 @@ MAX_ENDPOINT_LENGTH: Final = 255
 MAX_CAMERA_TIMEOUT_S: Final = Decimal("60")
 TIMEOUT_QUANTUM: Final = Decimal("0.01")
 _CAMERA_CODE_PATTERN: Final = re.compile(r"^[A-Z0-9][A-Z0-9-]*$")
+# The username is stored lowercase so ``F2`` auto-suggest and login stay unique
+# regardless of the caps lock key; dots and underscores are the only symbols.
+_USERNAME_PATTERN: Final = re.compile(r"^[a-z0-9][a-z0-9._]{2,49}$")
+USERNAME_MIN_LENGTH: Final = 3
+USERNAME_MAX_LENGTH: Final = 50
+MAX_FULL_NAME_LENGTH: Final = 120
 
 # --- Indonesian messages -----------------------------------------------------
 ERROR_COM_PORT_EMPTY: Final = "Port COM wajib diisi, contoh COM3."
@@ -332,6 +364,44 @@ SUCCESS_CAMERA_TEST: Final = (
     "Koneksi kamera {code} berhasil. Gambar diterima ({size} KB, {elapsed:.1f} s)."
 )
 ERROR_CAMERA_TEST: Final = "Koneksi kamera {code} gagal: {reason}"
+
+# --- User management messages (Task 5.6.1) ----------------------------------
+ERROR_USERNAME_REQUIRED: Final = "Username wajib diisi."
+ERROR_USERNAME_INVALID: Final = (
+    "Username minimal 3 karakter dan hanya boleh berisi huruf kecil, angka, "
+    "titik, atau garis bawah (contoh: operator1)."
+)
+ERROR_USERNAME_TAKEN: Final = "Username {username} sudah dipakai akun lain."
+ERROR_USER_FULL_NAME_REQUIRED: Final = "Nama lengkap wajib diisi."
+ERROR_USER_FULL_NAME_TOO_LONG: Final = (
+    "Nama lengkap terlalu panjang (maksimal 120 karakter)."
+)
+ERROR_USER_ROLE_INVALID: Final = (
+    "Peran pengguna harus ADMIN, SUPERVISOR, atau OPERATOR."
+)
+ERROR_USER_PASSWORD_REQUIRED: Final = (
+    "Password wajib diisi untuk akun baru (minimal 8 karakter)."
+)
+ERROR_USER_PIN_REQUIRED: Final = (
+    "PIN otorisasi wajib diisi untuk akun baru (tepat 6 digit angka)."
+)
+ERROR_USER_NOT_FOUND: Final = (
+    "Pengguna yang dipilih tidak ditemukan. Muat ulang daftar pengguna."
+)
+ERROR_USER_SELF_DISABLE: Final = (
+    "Anda tidak dapat menonaktifkan akun yang sedang dipakai."
+)
+ERROR_USER_LAST_ADMIN: Final = (
+    "Minimal satu akun Administrator harus tetap aktif. Ubah peran akun lain "
+    "terlebih dahulu."
+)
+ERROR_USER_ADMIN_FORBIDDEN: Final = (
+    "Supervisor tidak boleh menambah atau mengubah akun Administrator."
+)
+SUCCESS_USER_CREATED: Final = "Pengguna {username} berhasil disimpan."
+SUCCESS_USER_UPDATED: Final = "Pengguna {username} berhasil diperbarui."
+SUCCESS_USER_DISABLED: Final = "Akun {username} dinonaktifkan."
+SUCCESS_USER_ENABLED: Final = "Akun {username} diaktifkan."
 
 # --- Hardware plugin endpoint labels (Task T4.1.1) ---------------------------
 PLUGIN_URL_LABELS: Final[dict[str, str]] = {
@@ -602,6 +672,47 @@ def normalise_camera_name(raw: str | None) -> str:
     if len(text) > MAX_CAMERA_NAME_LENGTH:
         raise ValueError(ERROR_CAMERA_NAME_TOO_LONG)
     return text
+
+
+def normalise_user_full_name(raw: str | None) -> str:
+    """Return the full name with collapsed whitespace."""
+    text = " ".join((raw or "").split())
+    if not text:
+        raise ValueError(ERROR_USER_FULL_NAME_REQUIRED)
+    if len(text) > MAX_FULL_NAME_LENGTH:
+        raise ValueError(ERROR_USER_FULL_NAME_TOO_LONG)
+    return text
+
+
+def normalise_username(raw: str | None) -> str:
+    """Return the lowercase login name, or raise ``ValueError`` when invalid."""
+    text = (raw or "").strip().lower()
+    if not text:
+        raise ValueError(ERROR_USERNAME_REQUIRED)
+    if (
+        len(text) < USERNAME_MIN_LENGTH
+        or len(text) > USERNAME_MAX_LENGTH
+        or not _USERNAME_PATTERN.match(text)
+    ):
+        raise ValueError(ERROR_USERNAME_INVALID)
+    return text
+
+
+def validate_user_password(raw: str | None) -> str:
+    """Return the password to hash, or raise ``ValueError`` per policy."""
+    password = (raw or "").strip()
+    if not password:
+        raise ValueError(ERROR_USER_PASSWORD_REQUIRED)
+    security.validate_password(password)
+    return password
+
+
+def validate_user_pin(raw: str | None) -> str:
+    """Return the six digit PIN, or raise ``ValueError`` when invalid."""
+    pin = (raw or "").strip()
+    if not pin:
+        raise ValueError(ERROR_USER_PIN_REQUIRED)
+    return security.normalise_pin(pin)
 
 
 def calculate_margin_error_kg(
@@ -1307,6 +1418,305 @@ class SettingsLogic(BaseLogic):
         self._set_success(message)
         logger.info("Uji koneksi kamera %s berhasil", spec.code)
         return True
+
+    # ------------------------------------------------------------------
+    # User management (Task 5.6.1)
+    # ------------------------------------------------------------------
+    def load_users(self) -> list[UserRow]:
+        """Read the ``users`` table and fill the account list of the state."""
+        state = self._require_state()
+        rows = self._read(self._select_users)
+        state.load_users(rows)
+        return rows
+
+    def open_user(self, user_id: int | None) -> UserRow | None:
+        """Open one stored account in the editor form of the state."""
+        state = self._require_state()
+        state.select_user(user_id)
+        return state.selected_user
+
+    def new_user(self) -> None:
+        """Reset the user editor to a blank ``Pengguna Baru`` form."""
+        self._require_state().start_new_user()
+
+    @staticmethod
+    def _select_users(session: Session) -> list[UserRow]:
+        """Read every ``users`` row, active accounts first."""
+        statement = select(User).order_by(
+            User.is_active.desc(), User.username.asc()
+        )
+        return [
+            SettingsLogic._user_row(account)
+            for account in session.scalars(statement)
+        ]
+
+    @staticmethod
+    def _user_row(account: User) -> UserRow:
+        """Project one ORM account onto the immutable :class:`UserRow`."""
+        return UserRow(
+            id=account.id,
+            username=(account.username or "").strip(),
+            full_name=(account.full_name or "").strip(),
+            role=_enum_text(account.role),
+            is_active=bool(account.is_active),
+        )
+
+    def _user_payload(self) -> dict[str, Any]:
+        """Validate the user form and return the persistable payload."""
+        state = self._require_state()
+        values = state.user_values()
+        username = normalise_username(values[FIELD_USER_USERNAME])
+        full_name = normalise_user_full_name(values[FIELD_USER_FULL_NAME])
+        role = (values[FIELD_USER_ROLE] or "").strip().upper()
+        if role not in ROLE_LABELS:
+            raise ValueError(ERROR_USER_ROLE_INVALID)
+        password = (values[FIELD_USER_PASSWORD] or "").strip()
+        confirm = (values[FIELD_USER_CONFIRM] or "").strip()
+        pin = (values[FIELD_USER_PIN] or "").strip()
+        editing = state.selected_user_id is not None
+        if password or confirm:
+            password = validate_user_password(password)
+            if password != confirm:
+                raise ValueError(ERROR_PASSWORD_MISMATCH)
+        elif editing:
+            password = ""
+        else:
+            raise ValueError(ERROR_USER_PASSWORD_REQUIRED)
+        # A blank PIN on edit keeps the stored digest; a new account needs one.
+        pin = validate_user_pin(pin) if pin or not editing else ""
+        return {
+            "username": username,
+            "full_name": full_name,
+            "role": role,
+            "password": password,
+            "pin": pin,
+            "is_active": bool(state.user_active),
+        }
+
+    def save_user(
+        self,
+        actor_id: int | None = None,
+        *,
+        actor_role: str | None = None,
+    ) -> bool:
+        """Persist the user form; return ``False`` when it is rejected."""
+        state = self._require_state()
+        self._clear_messages()
+        try:
+            payload = self._user_payload()
+        except ValueError as exc:
+            self._set_error(str(exc))
+            return False
+        user_id = state.selected_user_id
+        saved_id = self._mutate(
+            lambda session: self._persist_user(
+                session, payload, user_id, actor_id, actor_role
+            )
+        )
+        if saved_id is None:
+            return False
+        self.load_users()
+        try:
+            state.select_user(saved_id)
+        except ValueError:  # pragma: no cover - the row was just committed
+            state.start_new_user()
+        message = (
+            SUCCESS_USER_UPDATED if user_id is not None else SUCCESS_USER_CREATED
+        )
+        self._set_success(message.format(username=payload["username"]))
+        logger.info(
+            "Akun %s disimpan oleh user_id=%s", payload["username"], actor_id
+        )
+        return True
+
+    def _persist_user(
+        self,
+        session: Session,
+        payload: dict[str, Any],
+        user_id: int | None,
+        actor_id: int | None,
+        actor_role: str | None,
+    ) -> int:
+        """Create or update one ``users`` row plus its audit entry."""
+        account: User | None = None
+        if user_id is not None:
+            account = session.get(User, user_id)
+            if account is None:
+                raise ValueError(ERROR_USER_NOT_FOUND)
+        self._ensure_can_manage_account(account, payload["role"], actor_role)
+        self._ensure_username_is_free(session, payload["username"], account)
+        if account is None:
+            action = ACTION_CREATE_USER
+            account = User()
+            session.add(account)
+            account.set_password(payload["password"])
+            account.set_pin(payload["pin"])
+        else:
+            action = ACTION_UPDATE_USER
+            self._ensure_admin_remains_active(
+                session, account, payload, actor_id
+            )
+            if payload["password"]:
+                account.set_password(payload["password"])
+            if payload["pin"]:
+                account.set_pin(payload["pin"])
+        account.username = payload["username"]
+        account.full_name = payload["full_name"]
+        account.role = UserRole(payload["role"])
+        account.is_active = bool(payload["is_active"])
+        session.flush()
+        _insert_audit(
+            session,
+            user_id=actor_id,
+            action=action,
+            details=(
+                f"Akun {account.username} ({_enum_text(account.role)}) "
+                f"{'dibuat' if action == ACTION_CREATE_USER else 'diperbarui'} "
+                f"melalui menu Settings > Manajemen User; status "
+                f"{'aktif' if account.is_active else 'nonaktif'}."
+            ),
+            target_table=AUDIT_TARGET_USER,
+            target_id=account.id,
+        )
+        return account.id
+
+    @staticmethod
+    def _ensure_can_manage_account(
+        account: User | None,
+        role: str,
+        actor_role: str | None,
+    ) -> None:
+        """Reject a Supervisor who tries to create or touch an Administrator."""
+        if actor_role != ROLE_SUPERVISOR:
+            return
+        if role == ROLE_ADMIN:
+            raise ValueError(ERROR_USER_ADMIN_FORBIDDEN)
+        if account is not None and _enum_text(account.role) == ROLE_ADMIN:
+            raise ValueError(ERROR_USER_ADMIN_FORBIDDEN)
+
+    @staticmethod
+    def _ensure_username_is_free(
+        session: Session,
+        username: str,
+        account: User | None,
+    ) -> None:
+        """Reject a login name already used by another account (any case)."""
+        statement = select(User).where(func.lower(User.username) == username)
+        if account is not None:
+            statement = statement.where(User.id != account.id)
+        if session.scalars(statement).first() is not None:
+            raise ValueError(ERROR_USERNAME_TAKEN.format(username=username))
+
+    @classmethod
+    def _ensure_admin_remains_active(
+        cls,
+        session: Session,
+        account: User,
+        payload: dict[str, Any],
+        actor_id: int | None,
+    ) -> None:
+        """Keep the signed in account and the last active Administrator."""
+        if account.id == actor_id and not payload["is_active"]:
+            raise ValueError(ERROR_USER_SELF_DISABLE)
+        active_admin = (
+            _enum_text(account.role) == ROLE_ADMIN and bool(account.is_active)
+        )
+        loses_admin = active_admin and (
+            payload["role"] != ROLE_ADMIN or not payload["is_active"]
+        )
+        if not loses_admin:
+            return
+        if cls._count_other_active_admins(session, account.id) == 0:
+            raise ValueError(ERROR_USER_LAST_ADMIN)
+
+    @staticmethod
+    def _count_other_active_admins(session: Session, user_id: int) -> int:
+        """Count the active Administrator accounts other than ``user_id``."""
+        statement = select(func.count(User.id)).where(
+            User.role == UserRole.ADMIN,
+            User.is_active.is_(True),
+            User.id != user_id,
+        )
+        return int(session.scalar(statement) or 0)
+
+    def toggle_user_active(
+        self,
+        user_id: int | None = None,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+    ) -> bool:
+        """Activate/deactivate one account; ``False`` when it is rejected."""
+        state = self._require_state()
+        self._clear_messages()
+        target_id = user_id if user_id is not None else state.selected_user_id
+        if target_id is None:
+            self._set_error(ERROR_USER_NOT_FOUND)
+            return False
+        result = self._mutate(
+            lambda session: self._toggle_user_row(
+                session, target_id, actor_id, actor_role
+            )
+        )
+        if result is None:
+            return False
+        username, is_active = result
+        self.load_users()
+        try:
+            state.select_user(target_id)
+        except ValueError:  # pragma: no cover - the row was just committed
+            state.start_new_user()
+        message = SUCCESS_USER_ENABLED if is_active else SUCCESS_USER_DISABLED
+        self._set_success(message.format(username=username))
+        logger.info(
+            "Akun %s %s oleh user_id=%s",
+            username,
+            "diaktifkan" if is_active else "dinonaktifkan",
+            actor_id,
+        )
+        return True
+
+    @classmethod
+    def _toggle_user_row(
+        cls,
+        session: Session,
+        user_id: int,
+        actor_id: int | None,
+        actor_role: str | None,
+    ) -> tuple[str, bool]:
+        """Flip ``is_active`` of one account and record the audit entry."""
+        account = session.get(User, user_id)
+        if account is None:
+            raise ValueError(ERROR_USER_NOT_FOUND)
+        if (
+            actor_role == ROLE_SUPERVISOR
+            and _enum_text(account.role) == ROLE_ADMIN
+        ):
+            raise ValueError(ERROR_USER_ADMIN_FORBIDDEN)
+        if account.is_active:
+            if account.id == actor_id:
+                raise ValueError(ERROR_USER_SELF_DISABLE)
+            if (
+                _enum_text(account.role) == ROLE_ADMIN
+                and cls._count_other_active_admins(session, account.id) == 0
+            ):
+                raise ValueError(ERROR_USER_LAST_ADMIN)
+        was_active = bool(account.is_active)
+        account.is_active = not was_active
+        session.flush()
+        _insert_audit(
+            session,
+            user_id=actor_id,
+            action=ACTION_DISABLE_USER if was_active else ACTION_ENABLE_USER,
+            details=(
+                f"Akun {account.username} "
+                f"{'dinonaktifkan' if was_active else 'diaktifkan'} melalui "
+                f"menu Settings > Manajemen User."
+            ),
+            target_table=AUDIT_TARGET_USER,
+            target_id=account.id,
+        )
+        return (account.username or "").strip(), bool(account.is_active)
 
     # ------------------------------------------------------------------
     # File > Export Backup Data

@@ -285,6 +285,36 @@ peran (`PLATE`/`LOAD`/`DO`) yang terpicu pada tahap penimbangan aktif — kamera
 > Catatan: karena varian database aktif adalah **PostgreSQL** (`05-2`), backup
 > tidak berupa salinan berkas `.db` melainkan dump JSON lintas backend.
 
+### Manajemen User (Task 5.6.1)
+
+Menu **Settings > Manajemen User** mengelola akun pada tabel `users`. Hanya
+Admin/Supervisor yang dapat membuka menu Settings.
+
+- **Tambah akun.** Isi Username (huruf kecil, angka, titik, garis bawah; 3-50
+  karakter), Nama Lengkap, Password minimal 8 karakter beserta konfirmasinya,
+  dan PIN otorisasi tepat 6 digit. Peran bawaan akun baru adalah Operator.
+- **Ubah akun.** Pilih baris pada daftar lalu ubah nama, peran, atau status.
+  Biarkan Password dan PIN kosong untuk mempertahankan digest lama; isi keduanya
+  bila ingin mereset kredensial.
+- **Nonaktifkan, bukan hapus.** Tiket, `AuditLog`, dan `captured_by_id` foto
+  mereferensikan `users`, sehingga akun tidak pernah dihapus permanen. Tombol
+  **Nonaktifkan**/**Aktifkan** membalik `is_active`; akun nonaktif hilang dari
+  pilihan cepat layar login tetapi seluruh riwayatnya tetap utuh.
+- **Pengaman anti-lockout.** Aplikasi menolak menonaktifkan akun yang sedang
+  dipakai, menonaktifkan atau menurunkan peran Administrator aktif terakhir, dan
+  Supervisor yang mencoba menambah/mengubah akun Administrator.
+- **Audit.** Setiap perubahan dicatat sebagai `CREATE_USER`, `UPDATE_USER`,
+  `DISABLE_USER`, atau `ENABLE_USER` pada `AuditLog` dengan
+  `target_table = users`.
+- **PIN** dipakai ulang pada dialog otorisasi koreksi berat dan pembatalan tiket
+  (VOID), jadi pastikan setiap operator memiliki PIN 6 digit.
+
+> **Akun Admin terkunci.** Bila seluruh akun Administrator tidak dapat dipakai,
+> aktifkan kembali salah satunya langsung di database
+> (`UPDATE users SET is_active = TRUE WHERE username = '...';`) lalu login dan
+> perbaiki peran akun lain. Seeder `.env` (`DEFAULT_ADMIN_USERNAME` /
+> `DEFAULT_ADMIN_PASSWORD`) hanya membuat akun saat tabel `users` masih kosong.
+
 ## 6. Menjalankan Pengujian
 
 ```powershell

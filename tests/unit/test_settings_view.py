@@ -27,13 +27,24 @@ from modules.settings.settings_state import (
     FIELD_FLOW_CONTROL,
     FIELD_PARITY,
     FIELD_STOP_BITS,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_PIN,
+    FIELD_USER_ROLE,
+    FIELD_USER_USERNAME,
     FLOW_CONTROL_OPTIONS,
     PARITY_OPTIONS,
     PASSWORD_FIELD_CONFIRM,
     PASSWORD_FIELD_CURRENT,
     PASSWORD_FIELD_NEW,
+    ROLE_OPERATOR,
+    ROLE_OPTIONS,
+    ROLE_SUPERVISOR,
     STOP_BITS_OPTIONS,
+    USER_INACTIVE_LABEL,
     SettingsState,
+    UserRow,
 )
 from tests.fakes import SETTINGS_FORM, StubSettingsLogic
 
@@ -337,4 +348,187 @@ def test_view_avoids_removed_flet_0x_apis() -> None:
 
     for removed_api in REMOVED_FLET_0X_APIS:
         assert removed_api not in source, f"API Flet 0.x terdeteksi: {removed_api}"
+
+
+# ---------------------------------------------------------------------------
+# Manajemen User (Task 5.6.1)
+# ---------------------------------------------------------------------------
+def _user_row(
+    user_id: int = 1,
+    *,
+    username: str = "operator1",
+    role: str = ROLE_OPERATOR,
+    is_active: bool = True,
+) -> UserRow:
+    """Build one detached account projection for the view cases."""
+    return UserRow(
+        id=user_id,
+        username=username,
+        full_name=f"Pengguna {username}",
+        role=role,
+        is_active=is_active,
+    )
+
+
+def test_build_panel_renders_the_user_management_section(view: Any) -> None:
+    view.build_panel()
+
+    for name in (
+        FIELD_USER_USERNAME,
+        FIELD_USER_FULL_NAME,
+        FIELD_USER_PASSWORD,
+        FIELD_USER_CONFIRM,
+        FIELD_USER_PIN,
+    ):
+        assert isinstance(view.user_field(name), ft.TextField)
+    assert view.user_field(FIELD_USER_PASSWORD).password is True
+    assert view.user_field(FIELD_USER_CONFIRM).password is True
+    assert view.user_field(FIELD_USER_PIN).password is True
+    assert [option.key for option in view.user_role_dropdown.options] == [
+        value for value, _ in ROLE_OPTIONS
+    ]
+    assert view.user_active_switch.value is True
+    assert len(view.user_table.columns) == len(settings_view.USER_COLUMN_TITLES)
+    assert view.user_empty_text.visible is True
+    assert view.user_title.value == "Pengguna Baru"
+    assert view.user_save_button.disabled is True
+    assert view.user_toggle_button.disabled is True
+
+
+def test_user_table_lists_the_stored_accounts(
+    view: Any,
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_users(
+        [
+            _user_row(role=ROLE_SUPERVISOR),
+            _user_row(2, username="operator2", is_active=False),
+        ]
+    )
+
+    view.build_panel()
+
+    assert view.user_empty_text.visible is False
+    assert len(view.user_table.rows) == 2
+    cells = [
+        [cell.content.value for cell in row.cells]
+        for row in view.user_table.rows
+    ]
+    assert cells[0] == [
+        "operator1",
+        "Pengguna operator1",
+        "Supervisor",
+        "Aktif",
+    ]
+    assert cells[1][3] == USER_INACTIVE_LABEL
+
+
+def test_user_form_shows_the_selected_account(
+    view: Any,
+    settings_state: SettingsState,
+) -> None:
+    settings_state.load_users([_user_row(role=ROLE_SUPERVISOR, is_active=False)])
+    settings_state.select_user(1)
+    settings_state.set_user_input(FIELD_USER_PASSWORD, "Rahasia#2026")
+
+    view.build_panel()
+
+    assert view.user_title.value == "Ubah operator1"
+    assert view.user_field(FIELD_USER_USERNAME).value == "operator1"
+    assert view.user_field(FIELD_USER_PASSWORD).value == "Rahasia#2026"
+    assert view.user_role_dropdown.value == ROLE_SUPERVISOR
+    assert view.user_active_switch.value is False
+    assert view.user_table.rows[0].selected is True
+    assert view.user_toggle_button.content == (
+        settings_view.USER_ACTIVATE_LABEL
+    )
+
+
+def test_user_buttons_follow_the_state_guards(
+    view: Any,
+    settings_state: SettingsState,
+) -> None:
+    settings_state.set_user_input(FIELD_USER_USERNAME, "operator1")
+    settings_state.set_user_input(FIELD_USER_FULL_NAME, "Operator Satu")
+    settings_state.set_user_input(FIELD_USER_PASSWORD, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_CONFIRM, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_PIN, "123456")
+
+    view.build_panel()
+
+    assert view.user_save_button.disabled is False
+    assert view.user_toggle_button.disabled is True
+    assert view.user_toggle_button.content == settings_view.USER_DEACTIVATE_LABEL
+
+    settings_state.is_user_busy = True
+    view.refresh()
+
+    assert view.user_save_button.disabled is True
+    assert view.user_save_button.content == settings_view.USER_SAVING_LABEL
+    assert view.user_field(FIELD_USER_USERNAME).disabled is True
+    assert view.user_role_dropdown.disabled is True
+    assert view.user_active_switch.disabled is True
+
+
+def test_user_events_delegate_to_the_coordinator(
+    view: Any,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    view.coordinator.app.show_shell(
+        full_name="Admin",
+        role=permissions.ROLE_ADMIN,
+        user_id=7,
+    )
+    settings_state.set_user_input(FIELD_USER_USERNAME, "operator1")
+    settings_state.set_user_input(FIELD_USER_FULL_NAME, "Operator Satu")
+    settings_state.set_user_input(FIELD_USER_PASSWORD, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_CONFIRM, "Rahasia#2026")
+    settings_state.set_user_input(FIELD_USER_PIN, "123456")
+    view.build_panel()
+
+    view.user_field(FIELD_USER_FULL_NAME).value = "Operator Satu Baru"
+    view.user_field(FIELD_USER_FULL_NAME).on_change(None)
+    view.user_role_dropdown.value = ROLE_SUPERVISOR
+    view.user_role_dropdown.on_select(None)
+    view.user_active_switch.value = False
+    view.user_active_switch.on_change(None)
+    view.user_save_button.on_click(None)
+
+    assert settings_state.user_full_name == "Operator Satu Baru"
+    assert settings_state.user_role == ROLE_SUPERVISOR
+    assert settings_state.user_active is False
+    assert stub_settings_logic.save_user_calls == [(7, permissions.ROLE_ADMIN)]
+    assert settings_state.success_message.startswith("Pengguna")
+
+
+def test_user_selection_new_and_toggle_delegate(
+    view: Any,
+    settings_state: SettingsState,
+    stub_settings_logic: StubSettingsLogic,
+) -> None:
+    view.coordinator.app.show_shell(
+        full_name="Admin",
+        role=permissions.ROLE_ADMIN,
+        user_id=7,
+    )
+    stub_settings_logic.users = [_user_row()]
+    settings_state.load_users(list(stub_settings_logic.users))
+    view.build_panel()
+
+    view.user_table.rows[0].on_select_change(None)
+
+    assert settings_state.selected_user_id == 1
+
+    view.user_toggle_button.on_click(None)
+
+    assert stub_settings_logic.toggle_user_calls == [
+        (1, 7, permissions.ROLE_ADMIN)
+    ]
+
+    view.user_new_button.on_click(None)
+
+    assert settings_state.selected_user_id is None
+    assert settings_state.user_username == ""
+
 

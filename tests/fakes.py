@@ -41,7 +41,7 @@ from modules.dashboard.dashboard_state import (
     is_open_weighing_shortcut,
 )
 from modules.settings.settings_logic import BackupResult, ScaleConnection
-from modules.settings.settings_state import CameraRow, SettingsState
+from modules.settings.settings_state import CameraRow, SettingsState, UserRow
 from modules.weighing.weighing_logic import compute_preview
 from modules.weighing.weighing_state import (
     FLOW_IN,
@@ -426,6 +426,18 @@ class StubSettingsLogic:
         self.test_camera_calls = 0
         self.test_camera_error: Exception | None = None
         self.test_camera_result = True
+        # --- user management (Task 5.6.1) --------------------------------
+        self.users: list[UserRow] = []
+        self.user_load_calls = 0
+        self.user_load_error: Exception | None = None
+        self.save_user_calls: list[tuple[int | None, str | None]] = []
+        self.save_user_error: Exception | None = None
+        self.save_user_result = True
+        self.toggle_user_calls: list[
+            tuple[int | None, int | None, str | None]
+        ] = []
+        self.toggle_user_error: Exception | None = None
+        self.toggle_user_result = True
 
     def load_config(self) -> None:
         """Pretend to read ``scale_configs`` and fill the form."""
@@ -549,6 +561,59 @@ class StubSettingsLogic:
         else:
             self.state.set_camera_test(False, "Koneksi kamera CAM-PLAT gagal.")
         return self.test_camera_result
+
+    # ------------------------------------------------------------------
+    # User management (Task 5.6.1)
+    # ------------------------------------------------------------------
+    def load_users(self) -> list[UserRow]:
+        """Publish the scripted ``users`` rows on the state."""
+        self.user_load_calls += 1
+        if self.user_load_error is not None:
+            raise self.user_load_error
+        self.state.load_users(list(self.users))
+        return list(self.users)
+
+    def open_user(self, user_id: int | None) -> UserRow | None:
+        """Open one scripted account in the editor form."""
+        self.state.select_user(user_id)
+        return self.state.selected_user
+
+    def new_user(self) -> None:
+        """Reset the editor to a blank ``Pengguna Baru`` form."""
+        self.state.start_new_user()
+
+    def save_user(
+        self,
+        actor_id: int | None = None,
+        *,
+        actor_role: str | None = None,
+    ) -> bool:
+        """Record the save request and publish a scripted outcome."""
+        self.save_user_calls.append((actor_id, actor_role))
+        if self.save_user_error is not None:
+            raise self.save_user_error
+        if not self.save_user_result:
+            self.state.error_message = "Username admin sudah dipakai akun lain."
+            return False
+        self.state.success_message = "Pengguna operator1 berhasil disimpan."
+        return True
+
+    def toggle_user_active(
+        self,
+        user_id: int | None = None,
+        *,
+        actor_id: int | None = None,
+        actor_role: str | None = None,
+    ) -> bool:
+        """Record the activation request and publish a scripted outcome."""
+        self.toggle_user_calls.append((user_id, actor_id, actor_role))
+        if self.toggle_user_error is not None:
+            raise self.toggle_user_error
+        if not self.toggle_user_result:
+            self.state.error_message = "Akun pengguna tidak ditemukan."
+            return False
+        self.state.success_message = "Akun operator1 dinonaktifkan."
+        return True
 
 
 class RecordingPage(FakePage):

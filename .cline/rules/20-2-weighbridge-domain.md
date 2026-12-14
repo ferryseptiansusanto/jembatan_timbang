@@ -1,6 +1,3 @@
----
-disabled: true
----
 # 20-2 — Weighbridge Domain & Anti-Fraud Rules
 
 ## Alur Transaksi Penimbangan (2 Tahap)

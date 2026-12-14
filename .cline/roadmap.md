@@ -750,3 +750,57 @@ Setiap modul fitur (`auth`, `dashboard`, `master_data`, `weighing`, `history`, `
   > pembacaan tag mengisi plat, input manual tetap diprioritaskan, serta
   > perangkat mati hanya menghasilkan peringatan ringan."
 
+### Fase 5.6 — Manajemen User (Settings)
+
+#### Task 5.6.1 — CRUD Akun Pengguna: Soft Delete & Pengaman Anti-Lockout
+
+* **Rules Aktif (`disabled: false`):** Core Rules (`00`–`06`, `50-1`) + `02`,
+  `03`, `04`, `20-1`
+
+* **Prompt:**
+
+  > "Tambahkan bagian **Manajemen User** pada layar Settings: daftar akun
+  > (`username`, nama lengkap, peran, status), form tambah/ubah akun (username
+  > unik, nama, password + konfirmasi, PIN 6 digit, peran, sakelar aktif), serta
+  > tombol Nonaktifkan/Aktifkan sebagai pengganti hapus permanen. Wajib ada
+  > pengaman: akun sendiri tidak bisa dinonaktifkan, Administrator aktif
+  > terakhir tidak bisa dinonaktifkan/diturunkan perannya, dan Supervisor tidak
+  > boleh membuat atau mengubah akun Administrator. Semua perubahan dicatat
+  > pada `AuditLog`, tanpa migrasi skema baru."
+
+* **Validation:**
+
+  > "`uv run pytest` seluruhnya PASS; `uv run alembic check` melaporkan tidak ada
+  > drift; akun baru dapat login dan muncul pada pilihan cepat layar login;
+  > password/PIN tersimpan sebagai digest PBKDF2; percobaan menonaktifkan akun
+  > sendiri, Administrator terakhir, atau mengelola Administrator sebagai
+  > Supervisor ditolak dengan pesan Bahasa Indonesia; seluruh baris kode <= 88
+  > kolom."
+
+* **Status:** ✅ DONE (2026-12-12) — Manajemen user end-to-end tanpa migrasi
+  (kolom `users` sudah lengkap): `settings_state.py` menambah konstanta
+  `FIELD_USER_*`/`ROLE_*`, `UserRow` (`role_label`/`status_label`/`summary`),
+  state `users`/`selected_user_id`/`user_*`/`is_user_busy` serta
+  `load_users`/`select_user`/`start_new_user`/`set_user_input`/
+  `set_user_active`/`clear_user_secrets`; `settings_logic.py` menambah
+  `normalise_username`/`normalise_user_full_name`/`validate_user_password`/
+  `validate_user_pin`, `load_users`/`open_user`/`new_user`/`save_user`/
+  `toggle_user_active` plus guard `_ensure_can_manage_account`/
+  `_ensure_username_is_free`/`_ensure_admin_remains_active` dan audit
+  `CREATE_USER`/`UPDATE_USER`/`DISABLE_USER`/`ENABLE_USER`; `settings_view.py`
+  menambah kartu **Manajemen User** (`USER_SECTION_TITLE`, tabel akun, form
+  password/PIN tersamar, dropdown peran, sakelar aktif, tombol User Baru /
+  Simpan User / Nonaktifkan-Aktifkan); `settings_coordinator.py` menjalankan
+  hashing di `asyncio.to_thread`, meneruskan `current_user_id`/`current_role`,
+  dan memuat daftar akun saat menu Settings dibuka. `tests/fakes.py`
+  `StubSettingsLogic` diperluas. **1778 test PASS** (55 test baru); coverage
+  `modules/settings` **96%** (`settings_state` 98%, `settings_logic` 96%,
+  `settings_view` 94%, `settings_coordinator` 93%); `uv run alembic check`
+  "No new upgrade operations detected"; seluruh baris <= 88 kolom.
+  *Catatan:* soft delete dipilih karena tiket, `AuditLog`, dan
+  `weighing_ticket_photos.created_by_id` mereferensikan `users`, sehingga
+  penghapusan permanen akan merusak jejak audit; akun nonaktif otomatis hilang
+  dari `AuthLogic.load_operator_options`; PIN mengikuti kebijakan
+  `core.security.normalise_pin` (tepat 6 digit), bukan 4–6 digit seperti draf
+  awal; `README.md` mendapat subbagian operasional Manajemen User.
+

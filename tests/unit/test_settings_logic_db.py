@@ -31,20 +31,37 @@ from models.master import Camera, CameraRole, CameraTrigger, ScaleConfig
 from models.transaction import AuditLog
 from modules.settings.settings_logic import (
     ACTION_CHANGE_PASSWORD,
+    ACTION_CREATE_USER,
     ACTION_DELETE_CAMERA,
+    ACTION_DISABLE_USER,
+    ACTION_ENABLE_USER,
     ACTION_EXPORT_BACKUP,
     ACTION_SAVE_CAMERA,
     ACTION_UPDATE_SETTINGS,
+    ACTION_UPDATE_USER,
     AUDIT_TARGET_CAMERA,
+    AUDIT_TARGET_USER,
     ERROR_CAMERA_CODE_TAKEN,
     ERROR_CAMERA_NOT_FOUND,
     ERROR_CAMERA_ROLE_INVALID,
     ERROR_CAMERA_ROLE_TAKEN,
     ERROR_CAMERA_SOURCE_REQUIRED,
+    ERROR_USER_ADMIN_FORBIDDEN,
+    ERROR_USER_LAST_ADMIN,
+    ERROR_USER_NOT_FOUND,
+    ERROR_USER_PASSWORD_REQUIRED,
+    ERROR_USER_PIN_REQUIRED,
+    ERROR_USER_SELF_DISABLE,
+    ERROR_USERNAME_TAKEN,
     SUCCESS_CAMERA_DELETED,
     SUCCESS_CAMERA_SAVED,
+    SUCCESS_USER_CREATED,
+    SUCCESS_USER_DISABLED,
+    SUCCESS_USER_UPDATED,
     ScaleConnection,
     SettingsLogic,
+    normalise_username,
+    validate_user_pin,
 )
 from modules.settings.settings_state import (
     CAMERA_ROLE_DO,
@@ -64,6 +81,15 @@ from modules.settings.settings_state import (
     FIELD_LOADCELL_CAPACITY_KG,
     FIELD_PARITY,
     FIELD_STOP_BITS,
+    FIELD_USER_CONFIRM,
+    FIELD_USER_FULL_NAME,
+    FIELD_USER_PASSWORD,
+    FIELD_USER_PIN,
+    FIELD_USER_ROLE,
+    FIELD_USER_USERNAME,
+    ROLE_ADMIN,
+    ROLE_OPERATOR,
+    ROLE_SUPERVISOR,
     SettingsState,
 )
 from tests.fakes import SETTINGS_FORM
@@ -814,5 +840,519 @@ def test_new_camera_resets_the_editor_to_a_blank_form(
     assert state.selected_camera_id is None
     assert state.camera_code == ""
     assert state.camera_role == CAMERA_ROLE_LOAD
+
+
+# ---------------------------------------------------------------------------
+# User management (Task 5.6.1)
+# ---------------------------------------------------------------------------
+NEW_USER_PASSWORD = "Operator#2026"
+NEW_USER_PIN = "654321"
+
+
+def _fill_user_form(
+    state: SettingsState,
+    *,
+    username: str = "operator1",
+    full_name: str = "Operator Satu",
+    role: str = ROLE_OPERATOR,
+    password: str = NEW_USER_PASSWORD,
+    confirm: str | None = None,
+    pin: str = NEW_USER_PIN,
+    is_active: bool = True,
+) -> None:
+    """Fill the user editor with a valid new account."""
+    state.set_user_input(FIELD_USER_USERNAME, username)
+    state.set_user_input(FIELD_USER_FULL_NAME, full_name)
+    state.set_user_input(FIELD_USER_ROLE, role)
+    state.set_user_input(FIELD_USER_PASSWORD, password)
+    state.set_user_input(
+        FIELD_USER_CONFIRM, password if confirm is None else confirm
+    )
+    state.set_user_input(FIELD_USER_PIN, pin)
+    state.set_user_active(is_active)
+
+
+def _add_operator(
+    session: Session,
+    username: str = "operator1",
+    *,
+    is_active: bool = True,
+) -> User:
+    """Insert one operator account directly (no audit noise)."""
+    account = User(
+        username=username,
+        full_name=f"Pengguna {username}",
+        role=UserRole.OPERATOR,
+        is_active=is_active,
+    )
+    account.set_password(PASSWORD)
+    account.set_pin("123456")
+    session.add(account)
+    session.commit()
+    return account
+
+
+@pytest.fixture
+def supervisor(session: Session) -> User:
+    """Active supervisor account used to prove the role restrictions."""
+    account = User(
+        username="spv1",
+        full_name="Supervisor Satu",
+        role=UserRole.SUPERVISOR,
+        is_active=True,
+    )
+    account.set_password(PASSWORD)
+    account.set_pin("123456")
+    session.add(account)
+    session.commit()
+    return account
+
+
+def test_save_user_creates_the_account_with_hashes_and_audit(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    _fill_user_form(state)
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is True
+
+    account = session.scalars(
+        select(User).where(User.username == "operator1")
+    ).one()
+    assert account.full_name == "Operator Satu"
+    assert account.role is UserRole.OPERATOR
+    assert account.is_active is True
+    assert account.verify_password(NEW_USER_PASSWORD) is True
+    assert account.verify_pin(NEW_USER_PIN) is True
+    assert state.selected_user_id == account.id
+    assert state.success_message == SUCCESS_USER_CREATED.format(
+        username="operator1"
+    )
+    assert state.error_message == ""
+    audit = session.scalars(
+        select(AuditLog).where(AuditLog.action == ACTION_CREATE_USER)
+    ).one()
+    assert audit.user_id == user.id
+    assert audit.target_table == AUDIT_TARGET_USER
+    assert audit.target_id == account.id
+
+
+def test_save_user_rejects_a_duplicate_username_in_any_case(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    _fill_user_form(state, username="ADMIN")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    assert state.error_message == ERROR_USERNAME_TAKEN.format(username="admin")
+    assert state.success_message == ""
+    assert len(session.scalars(select(User)).all()) == 1
+
+
+def test_save_user_keeps_the_password_when_the_fields_are_blank(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    logic.load_users()
+    state.select_user(user.id)
+    hash_before = user.password_hash
+    pin_before = user.pin_hash
+    state.set_user_input(FIELD_USER_FULL_NAME, "Administrator Utama")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is True
+
+    session.refresh(user)
+    assert user.full_name == "Administrator Utama"
+    assert user.password_hash == hash_before
+    assert user.pin_hash == pin_before
+    assert state.success_message == SUCCESS_USER_UPDATED.format(
+        username="admin"
+    )
+    audit = session.scalars(
+        select(AuditLog).where(AuditLog.action == ACTION_UPDATE_USER)
+    ).one()
+    assert audit.target_id == user.id
+
+
+def test_save_user_rejects_a_short_password(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    _fill_user_form(state, password="pendek")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    assert "minimal 8 karakter" in state.error_message
+
+
+def test_save_user_rejects_a_mismatched_confirmation(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    _fill_user_form(state, confirm="Operator#2027")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    assert "tidak sama" in state.error_message
+
+
+def test_save_user_rejects_an_invalid_pin(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    _fill_user_form(state, pin="12ab")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+    assert "angka" in state.error_message
+
+    _fill_user_form(state, pin="")
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+    assert state.error_message == ERROR_USER_PIN_REQUIRED
+
+
+def test_save_user_rejects_an_unknown_role_and_a_blank_name(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    _fill_user_form(state, role="MANAGER")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+    assert "harus ADMIN" in state.error_message
+
+    _fill_user_form(state, full_name="   ")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+    assert "Nama lengkap wajib" in state.error_message
+
+
+def test_save_user_rejects_deactivating_your_own_account(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    logic.load_users()
+    state.select_user(user.id)
+    state.set_user_active(False)
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    session.refresh(user)
+    assert user.is_active is True
+    assert state.error_message == ERROR_USER_SELF_DISABLE
+
+
+def test_save_user_rejects_demoting_the_last_active_admin(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    logic.load_users()
+    state.select_user(user.id)
+    state.set_user_input(FIELD_USER_ROLE, ROLE_SUPERVISOR)
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    session.refresh(user)
+    assert user.role is UserRole.ADMIN
+    assert state.error_message == ERROR_USER_LAST_ADMIN
+
+
+def test_save_user_allows_demoting_when_another_admin_exists(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    _fill_user_form(
+        state, username="admin2", full_name="Admin Dua", role=ROLE_ADMIN
+    )
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is True
+    second_admin = state.selected_user
+    assert second_admin is not None
+
+    logic.load_users()
+    state.select_user(user.id)
+    state.set_user_input(FIELD_USER_ROLE, ROLE_SUPERVISOR)
+
+    assert logic.save_user(second_admin.id, actor_role=ROLE_ADMIN) is True
+
+    session.refresh(user)
+    assert user.role is UserRole.SUPERVISOR
+    assert user.is_active is True
+
+
+def test_save_user_forbids_a_supervisor_to_manage_admins(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+    supervisor: User,
+) -> None:
+    _fill_user_form(
+        state, username="admin2", full_name="Admin Dua", role=ROLE_ADMIN
+    )
+
+    assert (
+        logic.save_user(supervisor.id, actor_role=ROLE_SUPERVISOR) is False
+    )
+    assert state.error_message == ERROR_USER_ADMIN_FORBIDDEN
+    assert (
+        session.scalars(
+            select(User).where(User.username == "admin2")
+        ).first()
+        is None
+    )
+
+    logic.load_users()
+    state.select_user(user.id)
+    state.set_user_input(FIELD_USER_FULL_NAME, "Administrator Diubah")
+
+    assert (
+        logic.save_user(supervisor.id, actor_role=ROLE_SUPERVISOR) is False
+    )
+    assert state.error_message == ERROR_USER_ADMIN_FORBIDDEN
+
+    session.refresh(user)
+    assert user.full_name == "Administrator"
+
+
+def test_toggle_user_active_round_trip_records_the_audit(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    operator = _add_operator(session)
+    logic.load_users()
+
+    assert (
+        logic.toggle_user_active(
+            operator.id, actor_id=user.id, actor_role=ROLE_ADMIN
+        )
+        is True
+    )
+
+    session.refresh(operator)
+    assert operator.is_active is False
+    assert state.success_message == SUCCESS_USER_DISABLED.format(
+        username="operator1"
+    )
+    assert state.selected_user_id == operator.id
+
+    assert (
+        logic.toggle_user_active(
+            operator.id, actor_id=user.id, actor_role=ROLE_ADMIN
+        )
+        is True
+    )
+
+    session.refresh(operator)
+    assert operator.is_active is True
+    logs = session.scalars(
+        select(AuditLog)
+        .where(
+            AuditLog.action.in_([ACTION_DISABLE_USER, ACTION_ENABLE_USER])
+        )
+        .order_by(AuditLog.id.asc())
+    ).all()
+    assert [log.action for log in logs] == [
+        ACTION_DISABLE_USER,
+        ACTION_ENABLE_USER,
+    ]
+    assert [log.target_id for log in logs] == [operator.id, operator.id]
+
+
+def test_toggle_user_active_rejects_self_and_the_last_admin(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    logic.load_users()
+
+    assert (
+        logic.toggle_user_active(
+            user.id, actor_id=user.id, actor_role=ROLE_ADMIN
+        )
+        is False
+    )
+    assert state.error_message == ERROR_USER_SELF_DISABLE
+
+    assert (
+        logic.toggle_user_active(
+            user.id, actor_id=None, actor_role=ROLE_ADMIN
+        )
+        is False
+    )
+    assert state.error_message == ERROR_USER_LAST_ADMIN
+
+    session.refresh(user)
+    assert user.is_active is True
+
+
+def test_toggle_user_active_rejects_an_unknown_account(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    assert (
+        logic.toggle_user_active(
+            999_999, actor_id=user.id, actor_role=ROLE_ADMIN
+        )
+        is False
+    )
+
+    assert "tidak ditemukan" in state.error_message
+
+
+def test_toggle_user_active_forbids_a_supervisor_to_disable_an_admin(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+    supervisor: User,
+) -> None:
+    assert (
+        logic.toggle_user_active(
+            user.id, actor_id=supervisor.id, actor_role=ROLE_SUPERVISOR
+        )
+        is False
+    )
+
+    assert state.error_message == ERROR_USER_ADMIN_FORBIDDEN
+
+
+def test_load_users_lists_inactive_accounts_and_opens_the_form(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    _add_operator(session, "operator2", is_active=False)
+
+    rows = logic.load_users()
+
+    assert [row.username for row in rows] == ["admin", "operator2"]
+    assert state.active_user_count == 1
+    assert state.users[-1].status_label == "Nonaktif"
+
+    row = logic.open_user(user.id)
+
+    assert row is not None
+    assert state.selected_user_id == user.id
+    assert state.user_role == ROLE_ADMIN
+
+    with pytest.raises(ValueError, match="tidak ditemukan"):
+        logic.open_user(999_999)
+
+    state.set_user_input(FIELD_USER_PASSWORD, "Rahasia#2026")
+    logic.new_user()
+
+    assert state.selected_user_id is None
+    assert state.user_role == ROLE_OPERATOR
+    assert state.user_password == ""
+
+
+def test_save_user_requires_a_password_for_a_new_account(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    _fill_user_form(state, password="", confirm="")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    assert state.error_message == ERROR_USER_PASSWORD_REQUIRED
+
+
+def test_save_user_resets_the_password_and_pin_on_edit(
+    logic: SettingsLogic,
+    state: SettingsState,
+    session: Session,
+    user: User,
+) -> None:
+    logic.load_users()
+    state.select_user(user.id)
+    state.set_user_input(FIELD_USER_PASSWORD, "RahasiaBaru#2026")
+    state.set_user_input(FIELD_USER_CONFIRM, "RahasiaBaru#2026")
+    state.set_user_input(FIELD_USER_PIN, "111222")
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is True
+
+    session.refresh(user)
+    assert user.verify_password("RahasiaBaru#2026") is True
+    assert user.verify_pin("111222") is True
+
+
+def test_save_user_reports_an_unknown_account(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    _fill_user_form(state)
+    state.selected_user_id = 999_999
+
+    assert logic.save_user(user.id, actor_role=ROLE_ADMIN) is False
+
+    assert state.error_message == ERROR_USER_NOT_FOUND
+
+
+def test_supervisor_cannot_edit_an_admin_even_as_an_operator(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+    supervisor: User,
+) -> None:
+    logic.load_users()
+    state.select_user(user.id)
+    state.set_user_input(FIELD_USER_ROLE, ROLE_OPERATOR)
+
+    assert (
+        logic.save_user(supervisor.id, actor_role=ROLE_SUPERVISOR) is False
+    )
+
+    assert state.error_message == ERROR_USER_ADMIN_FORBIDDEN
+
+
+def test_toggle_user_active_requires_a_selection(
+    logic: SettingsLogic,
+    state: SettingsState,
+    user: User,
+) -> None:
+    assert logic.toggle_user_active(actor_id=user.id) is False
+
+    assert state.error_message == ERROR_USER_NOT_FOUND
+
+
+def test_username_pin_and_full_name_validators() -> None:
+    assert normalise_username("  Operator.Satu  ") == "operator.satu"
+    assert validate_user_pin(" 123456 ") == "123456"
+
+    with pytest.raises(ValueError, match="wajib"):
+        normalise_username("   ")
+    with pytest.raises(ValueError, match="minimal 3"):
+        normalise_username("ab")
+    with pytest.raises(ValueError, match="hanya boleh"):
+        normalise_username("operator satu")
+    with pytest.raises(ValueError, match="angka"):
+        validate_user_pin("12ab")
+    with pytest.raises(ValueError, match="tepat 6"):
+        validate_user_pin("1234")
+    with pytest.raises(ValueError, match="wajib"):
+        validate_user_pin("")
+
+
 
 
